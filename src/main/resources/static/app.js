@@ -475,15 +475,69 @@
                     <span>${escapeHtml(script.path)}</span>
                     <span class="type">${escapeHtml(script.type)}</span>
                 </div>`).join('');
+            const scriptOptions = (detail.scripts || []).map(script =>
+                `<option value="${escapeHtml(script.path)}">${escapeHtml(script.path)} (${escapeHtml(script.type)})</option>`
+            ).join('');
+            const runner = scriptOptions ? `
+                <h3>试运行脚本</h3>
+                <div class="file-meta" style="margin-bottom:8px">
+                    这里的运行不经过模型，直接调用后端脚本执行器，用来验证参数和输出。
+                    在聊天中，Agent 会自己调用 run_skill_script 并显示工具卡片。
+                </div>
+                <div class="skill-run">
+                    <select id="skill-run-script">${scriptOptions}</select>
+                    <input id="skill-run-args" placeholder='参数 JSON 数组，例如 ["(2+3)*4"]'>
+                    <button type="button" id="skill-run-btn">运行</button>
+                </div>
+                <pre id="skill-run-output" class="skill-run-output">点击“运行”直接执行脚本</pre>` : '';
             const body = `
                 <div class="file-meta" style="margin-bottom:10px">${escapeHtml(detail.description || '')}</div>
                 ${scripts ? `<h3>Scripts</h3>${scripts}` : ''}
+                ${runner}
                 <h3>SKILL.md</h3>
                 <div>${renderMarkdown(detail.instructions || '')}</div>`;
             openModal(name, body);
+            bindSkillRunner(name);
         } catch (error) {
             toast('无法读取 skill：' + error.message, true);
         }
+    }
+
+    function bindSkillRunner(name) {
+        const button = $('#skill-run-btn');
+        const output = $('#skill-run-output');
+        if (!button || !output) {
+            return;
+        }
+        button.addEventListener('click', async () => {
+            const script = $('#skill-run-script').value;
+            const raw = $('#skill-run-args').value.trim();
+            let args = [];
+            if (raw) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    args = Array.isArray(parsed) ? parsed.map(String) : [String(parsed)];
+                } catch (error) {
+                    args = raw.split(/\s+/).filter(Boolean);
+                }
+            }
+            button.disabled = true;
+            output.textContent = '运行中…';
+            try {
+                const result = await api('/api/skills/' + encodeURIComponent(name) + '/run', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ script, args }),
+                });
+                output.textContent = `exitCode: ${result.exitCode}\n`
+                    + `timedOut: ${result.timedOut}\n`
+                    + `--- output ---\n${result.output || '(no output)'}`;
+            } catch (error) {
+                output.textContent = '运行失败：' + error.message;
+            } finally {
+                button.disabled = false;
+            }
+        });
     }
 
     async function reloadSkills() {
