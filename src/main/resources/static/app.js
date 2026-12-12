@@ -13,6 +13,8 @@
         uploading: false,
         abort: null,
         emptyTemplate: null,
+        explicitSkill: null,
+        slash: { open: false, items: [], index: 0 },
     };
 
     const icons = {
@@ -42,6 +44,28 @@
         });
 
         $('#input').addEventListener('keydown', event => {
+            if (state.slash.open) {
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    const count = state.slash.items.length;
+                    if (count) {
+                        const delta = event.key === 'ArrowDown' ? 1 : -1;
+                        state.slash.index = (state.slash.index + delta + count) % count;
+                        renderSlashItems();
+                    }
+                    return;
+                }
+                if (event.key === 'Enter' || event.key === 'Tab') {
+                    event.preventDefault();
+                    chooseSlash(state.slash.index);
+                    return;
+                }
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeSlashMenu();
+                    return;
+                }
+            }
             if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
                 if (!state.streaming) {
@@ -50,7 +74,10 @@
             }
         });
 
-        $('#input').addEventListener('input', autoGrow);
+        $('#input').addEventListener('input', () => {
+            autoGrow();
+            updateSlashMenu();
+        });
 
         $('#send-btn').addEventListener('click', event => {
             if (state.streaming) {
@@ -98,6 +125,13 @@
                 closeModal();
             }
         });
+        document.addEventListener('click', event => {
+            if (state.slash.open
+                && !event.target.closest('#slash-menu')
+                && event.target !== $('#input')) {
+                closeSlashMenu();
+            }
+        });
         document.addEventListener('keydown', event => {
             if (event.key === 'Escape') {
                 closeModal();
@@ -112,6 +146,7 @@
         const input = $('#input');
         const text = (typeof promptText === 'string' ? promptText : input.value).trim();
         const attachments = [...state.pending];
+        const forcedSkill = state.explicitSkill;
         if (!text && attachments.length === 0) {
             return;
         }
@@ -120,12 +155,15 @@
         }
 
         removeEmptyState();
-        appendUserMessage(text, attachments);
+        appendUserMessage(text, attachments, forcedSkill);
 
         input.value = '';
         autoGrow();
         state.pending = [];
+        state.explicitSkill = null;
         renderAttachmentChips();
+        renderSkillChip();
+        closeSlashMenu();
 
         const ctx = createAssistantMessage();
         state.streaming = true;
@@ -136,7 +174,12 @@
             const response = await fetch('/api/chat/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message: text, threadId: state.threadId, attachmentIds: attachments.map(a => a.id) }),
+                body: JSON.stringify({
+                    message: text,
+                    threadId: state.threadId,
+                    attachmentIds: attachments.map(a => a.id),
+                    skill: forcedSkill || null,
+                }),
                 signal: state.abort.signal,
             });
 
@@ -372,17 +415,21 @@
         scrollToBottom();
     }
 
-    function appendUserMessage(text, attachments) {
+    function appendUserMessage(text, attachments, skill) {
         const message = document.createElement('div');
         message.className = 'msg user';
         const attachmentLine = attachments.length
             ? `<div class="file-meta" style="margin-top:7px">附件：${attachments.map(a => escapeHtml(a.name)).join('、')}</div>`
+            : '';
+        const skillLine = skill
+            ? `<div class="file-meta" style="margin-top:7px">技能：${escapeHtml(skill)}</div>`
             : '';
         message.innerHTML = `
             <div class="avatar">你</div>
             <div class="bubble">
                 <div>${renderMarkdown(text || '（仅附件）')}</div>
                 ${attachmentLine}
+                ${skillLine}
             </div>`;
         $('#messages').append(message);
         scrollToBottom();
@@ -410,11 +457,106 @@
         state.threadId = newThreadId();
         saveThreadId(state.threadId);
         state.pending = [];
+        state.explicitSkill = null;
         renderAttachmentChips();
+        renderSkillChip();
+        closeSlashMenu();
         restoreEmptyState();
         updateSessionLabel();
         $('#input').focus();
         toast('已开始新会话');
+    }
+
+    /* ---------------- slash skill picker ---------------- */
+
+    function updateSlashMenu() {
+        const input = $('#input');
+        const match = /^\/([A-Za-z0-9_-]*)$/.exec(input.value);
+        if (!match) {
+            closeSlashMenu();
+            return;
+        }
+        const query = match[1].toLowerCase();
+        const items = state.skills.filter(skill =>
+            !query || skill.name.toLowerCase().includes(query));
+        state.slash.items = items;
+        state.slash.index = Math.min(state.slash.index, Math.max(0, items.length - 1));
+        state.slash.open = true;
+        $('#slash-menu').hidden = false;
+        renderSlashItems();
+    }
+
+    function renderSlashItems() {
+        const menu = $('#slash-menu');
+        const items = state.slash.items;
+        if (!items.length) {
+            menu.innerHTML = '<div class="slash-empty">没有匹配的技能，输入 / 查看全部</div>';
+            return;
+        }
+        menu.innerHTML = '<div class="slash-title">选择技能 · ↑↓ 选择 · Enter 确认</div>'
+            + items.map((skill, index) => `
+                <div class="slash-item ${index === state.slash.index ? 'active' : ''}" data-index="${index}">
+                    <div class="slash-item-name">${escapeHtml(skill.name)}</div>
+                    <div class="slash-item-desc">${escapeHtml(skill.description || '')}</div>
+                </div>`).join('');
+        menu.querySelectorAll('.slash-item').forEach(item => {
+            item.addEventListener('mouseenter', () => {
+                state.slash.index = Number(item.dataset.index);
+                renderSlashItems();
+            });
+            item.addEventListener('mousedown', event => {
+                event.preventDefault();
+                chooseSlash(Number(item.dataset.index));
+            });
+        });
+    }
+
+    function chooseSlash(index) {
+        const skill = state.slash.items[index];
+        if (!skill) {
+            return;
+        }
+        state.explicitSkill = skill.name;
+        const input = $('#input');
+        input.value = '';
+        autoGrow();
+        closeSlashMenu();
+        renderSkillChip();
+        input.focus();
+    }
+
+    function closeSlashMenu() {
+        state.slash.open = false;
+        state.slash.items = [];
+        state.slash.index = 0;
+        const menu = $('#slash-menu');
+        if (menu) {
+            menu.hidden = true;
+        }
+    }
+
+    function renderSkillChip() {
+        const bar = $('#skill-chip-bar');
+        if (!bar) {
+            return;
+        }
+        bar.innerHTML = '';
+        if (!state.explicitSkill) {
+            return;
+        }
+        const chip = document.createElement('div');
+        chip.className = 'skill-chip';
+        chip.innerHTML = `<span>技能</span><strong>${escapeHtml(state.explicitSkill)}</strong>`;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.title = '取消技能';
+        remove.addEventListener('click', () => {
+            state.explicitSkill = null;
+            renderSkillChip();
+        });
+        chip.append(remove);
+        bar.append(chip);
     }
 
     function setComposerState() {

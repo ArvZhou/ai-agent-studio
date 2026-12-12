@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import com.agentstudio.config.AgentProperties;
 import com.agentstudio.file.FileStorageService;
 import com.agentstudio.mcp.McpToolService;
+import com.agentstudio.skill.Skill;
 import com.agentstudio.skill.SkillRegistry;
 import com.agentstudio.skill.SkillTools;
 import com.alibaba.cloud.ai.graph.NodeOutput;
@@ -82,7 +83,13 @@ public class AgentService {
         emitter.onTimeout(emitter::complete);
 
         String threadId = normaliseThreadId(request.threadId());
-        send(emitter, Map.of("type", "start", "threadId", threadId));
+        Map<String, Object> start = new LinkedHashMap<>();
+        start.put("type", "start");
+        start.put("threadId", threadId);
+        if (request.skill() != null && !request.skill().isBlank()) {
+            start.put("skill", request.skill().trim());
+        }
+        send(emitter, start);
 
         UserMessage userMessage;
         try {
@@ -132,9 +139,11 @@ public class AgentService {
             throw new IllegalArgumentException("Message and attachment are both empty");
         }
 
-        String fullText = message;
+        String skillSection = buildSkillSection(request.skill());
+
+        String fullText = message + skillSection;
         if (!attachments.text().isBlank()) {
-            fullText = message + "\n\n--- 用户上传的附件内容 ---" + attachments.text();
+            fullText = fullText + "\n\n--- 用户上传的附件内容 ---" + attachments.text();
         }
 
         UserMessage.Builder builder = UserMessage.builder().text(fullText);
@@ -142,6 +151,29 @@ public class AgentService {
             builder.media(attachments.media());
         }
         return builder.build();
+    }
+
+    /**
+     * When the user explicitly picks a skill from the slash menu, inject its
+     * SKILL.md into the prompt and require the model to follow it.
+     */
+    private String buildSkillSection(String requestedSkill) {
+        if (requestedSkill == null || requestedSkill.isBlank()) {
+            return "";
+        }
+        String name = requestedSkill.trim();
+        Skill skill = skillRegistry.find(name).orElseThrow(() -> new IllegalArgumentException(
+                "Skill not found: " + name + ". Available: "
+                        + skillRegistry.list().stream().map(Skill::name).toList()));
+
+        String instructions = skill.rawText();
+        if (instructions.length() > 8000) {
+            instructions = instructions.substring(0, 8000) + "\n...[SKILL.md 已截断]";
+        }
+        return "\n\n[用户显式选择的 Skill: " + skill.name() + "]\n"
+                + "本次回答必须使用这个技能。请严格遵循下面的 SKILL.md，"
+                + "并按其中说明调用 run_skill_script 执行脚本，不要编造执行结果。\n"
+                + "----- SKILL.md -----\n" + instructions + "\n----- SKILL.md 结束 -----\n";
     }
 
     private void handleOutput(NodeOutput output, SseEmitter emitter, Set<String> seenToolCalls) {
