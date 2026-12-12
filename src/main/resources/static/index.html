@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Agent Studio · Spring AI Alibaba</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+    <header class="topbar">
+        <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none">
+                    <path d="M12 2.6l1.9 5.4 5.5 2-5.5 2-1.9 5.4-1.9-5.4-5.5-2 5.5-2L12 2.6z" fill="currentColor"/>
+                    <path d="M18.8 15.4l.9 2.5 2.5.9-2.5.9-.9 2.5-.9-2.5-2.5-.9 2.5-.9.9-2.5z" fill="currentColor" opacity=".55"/>
+                </svg>
+            </div>
+            <div class="brand-text">
+                <div class="brand-title">Agent Studio</div>
+                <div class="brand-sub">Spring AI Alibaba 1.1.2.2 · Skills · MCP</div>
+            </div>
+        </div>
+        <div class="topbar-actions">
+            <span class="pill" id="model-pill">
+                <span class="dot"></span><span id="model-name">connecting…</span>
+            </span>
+            <button class="btn ghost" id="sidebar-toggle" title="显示/隐藏侧栏" aria-label="显示或隐藏侧栏">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round"/>
+                </svg>
+            </button>
+            <button class="btn ghost" id="new-chat">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M12 5v14M5 12h14" stroke-linecap="round"/>
+                </svg>
+                新对话
+            </button>
+        </div>
+    </header>
+
+    <div class="shell">
+        <aside class="sidebar" id="sidebar">
+            <section class="panel">
+                <div class="panel-head">
+                    <h2>Skills</h2>
+                    <button class="icon-btn" id="reload-skills" title="重新加载 skills">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M20 11a8 8 0 10-2.34 5.66M20 4v7h-7" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </button>
+                </div>
+                <div class="panel-body" id="skill-list">
+                    <div class="skeleton-line"></div>
+                </div>
+                <div class="panel-foot">来自 ./skills 目录，可热加载</div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-head">
+                    <h2>MCP 工具</h2>
+                    <span class="badge" id="mcp-count">0</span>
+                </div>
+                <div class="panel-body" id="mcp-list">
+                    <div class="skeleton-line"></div>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-head">
+                    <h2>文件</h2>
+                    <span class="badge" id="file-count">0</span>
+                </div>
+                <div class="upload-zone" id="upload-zone">
+                    <input type="file" id="file-input" multiple hidden>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                        <path d="M12 16V4m0 0L7 9m5-5l5 5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>点击或拖拽上传</span>
+                    <small>PDF / Word / Excel / 图片 / 文本</small>
+                </div>
+                <div class="panel-body file-list" id="file-list"></div>
+            </section>
+        </aside>
+
+        <main class="chat">
+            <div class="messages" id="messages">
+                <div class="empty" id="empty-state">
+                    <div class="empty-mark">
+                        <svg viewBox="0 0 24 24" fill="none">
+                            <path d="M12 2.6l1.9 5.4 5.5 2-5.5 2-1.9 5.4-1.9-5.4-5.5-2 5.5-2L12 2.6z" fill="currentColor"/>
+                        </svg>
+                    </div>
+                    <h1>让 Agent 使用你的工具</h1>
+                    <p>本地 Skills 负责流程，MCP 负责连接，附件负责上下文。上传一份文档，或直接描述任务。</p>
+                    <div class="suggestions">
+                        <button class="suggestion" data-prompt="先列出你有哪些 skills，并介绍一下它们的用途。">
+                            <span class="suggestion-title">盘点 Skills</span>
+                            <span class="suggestion-sub">列出本地技能与脚本</span>
+                        </button>
+                        <button class="suggestion" data-prompt="用 text-stats skill 统计这段文字：Agent 把模型、工具和文件连接在了一起。">
+                            <span class="suggestion-title">运行脚本</span>
+                            <span class="suggestion-sub">Python / Node 脚本执行</span>
+                        </button>
+                        <button class="suggestion" data-prompt="看看当前 MCP 提供了哪些工具，并说明它们能做什么。">
+                            <span class="suggestion-title">检查 MCP</span>
+                            <span class="suggestion-sub">查看已连接的服务端工具</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="composer-wrap">
+                <div class="attachment-chips" id="attachment-chips"></div>
+                <form class="composer" id="composer">
+                    <button type="button" class="attach-btn" id="attach-btn" title="上传附件">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 01-7.78-7.78l8.49-8.49a3.5 3.5 0 014.95 4.95l-8.49 8.49a1.5 1.5 0 01-2.12-2.12l7.78-7.78" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </button>
+                    <textarea id="input" rows="1" placeholder="描述任务，或上传文件后提问… (Enter 发送 / Shift+Enter 换行)"></textarea>
+                    <button type="submit" class="send-btn" id="send-btn" title="发送">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M4 12l16-8-4.5 16-4-6.5L4 12z" stroke-linejoin="round"/>
+                        </svg>
+                    </button>
+                </form>
+                <div class="composer-hint">
+                    <span>Spring AI Alibaba ReactAgent</span>
+                    <span class="sep">·</span>
+                    <span>支持多模态图片理解</span>
+                    <span class="sep">·</span>
+                    <span id="session-label">新会话</span>
+                </div>
+            </div>
+        </main>
+    </div>
+</div>
+
+<div class="modal" id="modal" hidden>
+    <div class="modal-backdrop" data-close="1"></div>
+    <div class="modal-card" role="dialog" aria-modal="true">
+        <div class="modal-head">
+            <h2 id="modal-title"></h2>
+            <button class="icon-btn" data-close="1" title="关闭">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M6 6l12 12M18 6L6 18" stroke-linecap="round"/>
+                </svg>
+            </button>
+        </div>
+        <div class="modal-body" id="modal-body"></div>
+    </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+    "java.configuration.updateBuildConfiguration": "automatic",
+    "java.compile.nullAnalysis.mode": "automatic",
+    "java.configuration.runtimes": [
+        {
+            "name": "JavaSE-17",
+            "path": "/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home",
+            "default": true
+        }
+    ],
+    "maven.executable.preferMavenWrapper": true,
+    "files.exclude": {
+        "**/target": true
+    },
+    "search.exclude": {
+        "**/target": true,
+        "**/node_modules": true
+    },
+    "files.associations": {
+        "*.env": "properties"
+    }
+}

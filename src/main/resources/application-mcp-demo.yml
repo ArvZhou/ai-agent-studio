@@ -1,0 +1,17 @@
+# Demo profile: connect the agent to the local Node MCP server in ./mcp-servers/demo
+#
+#   1. cd mcp-servers/demo && npm install
+#   2. ./mvnw spring-boot:run -Dspring-boot.run.profiles=mcp-demo
+#
+# The MCP server is started with stdio, using the working directory of the JVM.
+spring:
+  ai:
+    mcp:
+      client:
+        enabled: true
+        stdio:
+          connections:
+            demo:
+              command: node
+              args:
+                - ./mcp-servers/demo/server.mjs

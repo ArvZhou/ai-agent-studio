@@ -1,0 +1,294 @@
+package com.agentstudio.agent;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+import com.agentstudio.config.AgentProperties;
+import com.agentstudio.file.FileStorageService;
+import com.agentstudio.mcp.McpToolService;
+import com.agentstudio.skill.SkillRegistry;
+import com.agentstudio.skill.SkillTools;
+import com.alibaba.cloud.ai.graph.NodeOutput;
+import com.alibaba.cloud.ai.graph.RunnableConfig;
+import com.alibaba.cloud.ai.graph.agent.ReactAgent;
+import com.alibaba.cloud.ai.graph.agent.hook.modelcalllimit.ModelCallLimitHook;
+import com.alibaba.cloud.ai.graph.checkpoint.savers.MemorySaver;
+import com.alibaba.cloud.ai.graph.streaming.OutputType;
+import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.support.ToolCallbacks;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+/**
+ * Owns the ReAct agent and turns its streaming output into Server-Sent Events.
+ */
+@Service
+public class AgentService {
+
+    private static final Logger log = LoggerFactory.getLogger(AgentService.class);
+
+    private final ChatModel chatModel;
+    private final SkillTools skillTools;
+    private final SkillRegistry skillRegistry;
+    private final McpToolService mcpToolService;
+    private final AgentProperties properties;
+    private final FileStorageService fileStorageService;
+    private final MemorySaver memorySaver;
+    private final ObjectMapper objectMapper;
+
+    private volatile ReactAgent agent;
+    private volatile int agentSkillVersion = -1;
+
+    public AgentService(ChatModel chatModel,
+                        SkillTools skillTools,
+                        SkillRegistry skillRegistry,
+                        McpToolService mcpToolService,
+                        AgentProperties properties,
+                        FileStorageService fileStorageService,
+                        MemorySaver memorySaver,
+                        ObjectMapper objectMapper) {
+        this.chatModel = chatModel;
+        this.skillTools = skillTools;
+        this.skillRegistry = skillRegistry;
+        this.mcpToolService = mcpToolService;
+        this.properties = properties;
+        this.fileStorageService = fileStorageService;
+        this.memorySaver = memorySaver;
+        this.objectMapper = objectMapper;
+    }
+
+    /**
+     * Starts a chat turn. Tokens, tool calls and the final status are pushed as SSE
+     * events named "message" whose data is a JSON object with a "type" field.
+     */
+    public SseEmitter stream(ChatRequest request) {
+        SseEmitter emitter = new SseEmitter(0L);
+        emitter.onTimeout(emitter::complete);
+
+        String threadId = normaliseThreadId(request.threadId());
+        send(emitter, Map.of("type", "start", "threadId", threadId));
+
+        UserMessage userMessage;
+        try {
+            userMessage = buildUserMessage(request);
+        }
+        catch (Exception e) {
+            sendError(emitter, e.getMessage());
+            return emitter;
+        }
+
+        RunnableConfig config = RunnableConfig.builder().threadId(threadId).build();
+        Set<String> seenToolCalls = ConcurrentHashMap.newKeySet();
+
+        try {
+            ReactAgent current = ensureAgent();
+            current.stream(userMessage, config).subscribe(
+                    output -> {
+                        try {
+                            handleOutput(output, emitter, seenToolCalls);
+                        }
+                        catch (Exception e) {
+                            log.warn("Failed to translate agent output: {}", e.getMessage());
+                        }
+                    },
+                    error -> {
+                        log.error("Agent stream failed", error);
+                        sendError(emitter, error.getMessage());
+                    },
+                    () -> {
+                        send(emitter, Map.of("type", "done"));
+                        complete(emitter);
+                    });
+        }
+        catch (Exception e) {
+            log.error("Cannot start agent stream", e);
+            sendError(emitter, e.getMessage());
+        }
+        return emitter;
+    }
+
+    private UserMessage buildUserMessage(ChatRequest request) {
+        String message = request.message() == null ? "" : request.message().trim();
+        FileStorageService.AttachmentContext attachments =
+                fileStorageService.buildAttachmentContext(request.attachmentIds());
+
+        if (message.isBlank() && attachments.text().isBlank() && attachments.media().isEmpty()) {
+            throw new IllegalArgumentException("Message and attachment are both empty");
+        }
+
+        String fullText = message;
+        if (!attachments.text().isBlank()) {
+            fullText = message + "\n\n--- 用户上传的附件内容 ---" + attachments.text();
+        }
+
+        UserMessage.Builder builder = UserMessage.builder().text(fullText);
+        if (!attachments.media().isEmpty()) {
+            builder.media(attachments.media());
+        }
+        return builder.build();
+    }
+
+    private void handleOutput(NodeOutput output, SseEmitter emitter, Set<String> seenToolCalls) {
+        if (!(output instanceof StreamingOutput<?> streaming)) {
+            return;
+        }
+        OutputType type = streaming.getOutputType();
+        Message message = streaming.message();
+        if (message == null) {
+            return;
+        }
+
+        if (type == OutputType.AGENT_MODEL_STREAMING && message instanceof AssistantMessage assistant) {
+            Object reasoning = assistant.getMetadata().get("reasoningContent");
+            if (reasoning != null && !reasoning.toString().isBlank()) {
+                send(emitter, Map.of("type", "reasoning", "text", reasoning.toString()));
+            }
+            String text = assistant.getText();
+            if (text != null && !text.isEmpty()) {
+                send(emitter, Map.of("type", "delta", "text", text));
+            }
+        }
+        else if (type == OutputType.AGENT_MODEL_FINISHED && message instanceof AssistantMessage assistant
+                && assistant.hasToolCalls()) {
+            for (AssistantMessage.ToolCall toolCall : assistant.getToolCalls()) {
+                if (seenToolCalls.add(toolCall.id())) {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("type", "tool_call");
+                    payload.put("id", toolCall.id());
+                    payload.put("name", toolCall.name());
+                    payload.put("arguments", toolCall.arguments());
+                    send(emitter, payload);
+                }
+            }
+        }
+        else if (type == OutputType.AGENT_TOOL_FINISHED && message instanceof ToolResponseMessage toolResponse) {
+            for (ToolResponseMessage.ToolResponse response : toolResponse.getResponses()) {
+                String data = Objects.toString(response.responseData(), "");
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("type", "tool_result");
+                payload.put("name", response.name());
+                payload.put("preview", truncate(data, 600));
+                send(emitter, payload);
+            }
+        }
+    }
+
+    private synchronized ReactAgent ensureAgent() {
+        int version = skillRegistry.version();
+        if (agent != null && agentSkillVersion == version) {
+            return agent;
+        }
+
+        Map<String, ToolCallback> toolsByName = new LinkedHashMap<>();
+        for (ToolCallback callback : ToolCallbacks.from(skillTools)) {
+            toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+        }
+        for (ToolCallback callback : mcpToolService.toolCallbacks()) {
+            toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+        }
+
+        ReactAgent built = ReactAgent.builder()
+                .name(properties.getName())
+                .model(chatModel)
+                .systemPrompt(buildInstruction())
+                .tools(new ArrayList<>(toolsByName.values()))
+                .saver(memorySaver)
+                .hooks(ModelCallLimitHook.builder().runLimit(properties.getMaxModelCalls()).build())
+                .build();
+
+        this.agent = built;
+        this.agentSkillVersion = version;
+        log.info("ReactAgent rebuilt with {} tool(s) (skill version {})", toolsByName.size(), version);
+        return built;
+    }
+
+    private String buildInstruction() {
+        return """
+                你是 Agent Studio 中的 AI Agent，运行在一个支持工具调用的 Spring AI Alibaba 应用中。
+
+                ## 你可以做什么
+                1. 理解并与用户多轮对话，记住同一会话中之前的内容。
+                2. 使用本地 Skills：技能由 SKILL.md 指令文件和 scripts/ 目录下的 Python / Node 脚本组成。
+                3. 使用 MCP 工具：如果工具列表中包含来自 MCP Server 的工具，请按其描述直接调用。
+                4. 阅读用户上传的附件：文本、PDF、Word、Excel 会被解析成文本注入对话；图片会以多模态形式提供。
+
+                ## 当前可用的 Skills
+                %s
+
+                ## 使用 Skills 的规则
+                - 当任务与某个 Skill 的描述匹配时，先调用 list_skills 确认，再调用 read_skill 阅读完整说明。
+                - 必须按照 SKILL.md 中写明的参数格式调用 run_skill_script，参数以字符串数组逐个传入。
+                - 运行脚本后，基于真实的 stdout / stderr / exitCode 回答，绝对不要编造脚本结果。
+                - 如果脚本失败，先阅读错误信息，必要时修正参数后重试一次；仍失败则向用户说明原因。
+                - 只运行 read_skill 或 list_skills 中出现过的脚本路径。
+
+                ## 回答风格
+                - 默认使用中文回答，除非用户使用其他语言。
+                - 简洁、准确，必要时给出步骤或代码块。
+                - 不确定时说明不确定性，不要假装已经执行过某个操作。
+                """.formatted(skillRegistry.promptIndex());
+    }
+
+    private static String normaliseThreadId(String threadId) {
+        if (threadId != null && threadId.matches("[A-Za-z0-9_-]{1,64}")) {
+            return threadId;
+        }
+        return "web-" + UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private static String truncate(String text, int max) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= max ? text : text.substring(0, max) + "…";
+    }
+
+    private void sendError(SseEmitter emitter, String message) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("type", "error");
+        payload.put("message", message == null ? "Unknown error" : message);
+        send(emitter, payload);
+        complete(emitter);
+    }
+
+    private void send(SseEmitter emitter, Map<String, Object> payload) {
+        try {
+            String json = objectMapper.writeValueAsString(payload);
+            synchronized (emitter) {
+                emitter.send(SseEmitter.event()
+                        .name("message")
+                        .data(json, MediaType.APPLICATION_JSON));
+            }
+        }
+        catch (Exception e) {
+            log.debug("SSE send failed (client disconnected?): {}", e.getMessage());
+        }
+    }
+
+    private void complete(SseEmitter emitter) {
+        try {
+            synchronized (emitter) {
+                emitter.complete();
+            }
+        }
+        catch (Exception ignored) {
+            // already completed
+        }
+    }
+}

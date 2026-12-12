@@ -1,0 +1,57 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: ai-agent-studio
+  # Loads ./.env automatically (KEY=VALUE). Optional, so the app still starts without it.
+  config:
+    import: optional:file:./.env[.properties]
+  servlet:
+    multipart:
+      max-file-size: 25MB
+      max-request-size: 60MB
+  ai:
+    openai:
+      # Any OpenAI-compatible endpoint. Defaults are tuned for DeepSeek.
+      # DeepSeek docs: base-url https://api.deepseek.com (do NOT append /v1)
+      api-key: ${OPENAI_API_KEY:sk-local-demo}
+      base-url: ${OPENAI_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          model: ${OPENAI_MODEL:deepseek-chat}
+          temperature: ${OPENAI_TEMPERATURE:0.3}
+    mcp:
+      client:
+        # Enable with MCP_ENABLED=true, or with the mcp-demo profile (see application-mcp-demo.yml)
+        enabled: ${MCP_ENABLED:false}
+        name: ai-agent-studio
+        version: 1.0.0
+        type: SYNC
+        request-timeout: 60s
+        toolcallback:
+          enabled: true
+  jackson:
+    default-property-inclusion: non_null
+
+ai:
+  agent:
+    name: studio-agent
+    max-model-calls: 20
+  skills:
+    dir: ${SKILLS_DIR:./skills}
+    python-command: ${PYTHON_COMMAND:python3}
+    node-command: ${NODE_COMMAND:node}
+    timeout-seconds: 60
+    max-output-chars: 20000
+  files:
+    dir: ${FILES_DIR:./data/uploads}
+    max-parse-chars: 200000
+    max-inline-chars-per-file: 8000
+    max-inline-chars-total: 30000
+
+logging:
+  level:
+    com.agentstudio: INFO
+    org.springframework.ai.mcp: INFO

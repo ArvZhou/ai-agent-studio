@@ -1,0 +1,785 @@
+/* Agent Studio frontend: SSE chat, skills, MCP tools, uploads. */
+(() => {
+    'use strict';
+
+    const $ = (selector, root = document) => root.querySelector(selector);
+
+    const state = {
+        threadId: loadThreadId(),
+        pending: [],
+        files: [],
+        skills: [],
+        streaming: false,
+        uploading: false,
+        abort: null,
+        emptyTemplate: null,
+    };
+
+    const icons = {
+        send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12l16-8-4.5 16-4-6.5L4 12z" stroke-linejoin="round"/></svg>',
+        stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg>',
+    };
+
+    document.addEventListener('DOMContentLoaded', init);
+
+    function init() {
+        state.emptyTemplate = $('#empty-state').cloneNode(true);
+        updateSessionLabel();
+        bindEvents();
+        loadStatus();
+        loadSkills();
+        loadMcpTools();
+        loadFiles();
+    }
+
+    function bindEvents() {
+        $('#composer').addEventListener('submit', event => {
+            event.preventDefault();
+            if (state.streaming) {
+                return;
+            }
+            send();
+        });
+
+        $('#input').addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+                event.preventDefault();
+                if (!state.streaming) {
+                    send();
+                }
+            }
+        });
+
+        $('#input').addEventListener('input', autoGrow);
+
+        $('#send-btn').addEventListener('click', event => {
+            if (state.streaming) {
+                event.preventDefault();
+                state.abort?.abort();
+            }
+        });
+
+        $('#attach-btn').addEventListener('click', () => $('#file-input').click());
+        $('#file-input').addEventListener('click', event => event.stopPropagation());
+        $('#file-input').addEventListener('change', event => {
+            uploadFiles(event.target.files);
+            event.target.value = '';
+        });
+
+        const zone = $('#upload-zone');
+        zone.addEventListener('click', () => $('#file-input').click());
+        zone.addEventListener('dragover', event => {
+            event.preventDefault();
+            zone.classList.add('dragover');
+        });
+        zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
+        zone.addEventListener('drop', event => {
+            event.preventDefault();
+            zone.classList.remove('dragover');
+            uploadFiles(event.dataTransfer.files);
+        });
+
+        document.addEventListener('dragover', event => event.preventDefault());
+        document.addEventListener('drop', event => event.preventDefault());
+
+        $('#messages').addEventListener('click', event => {
+            const suggestion = event.target.closest('.suggestion');
+            if (suggestion && !state.streaming) {
+                send(suggestion.dataset.prompt || '');
+            }
+        });
+
+        $('#reload-skills').addEventListener('click', reloadSkills);
+        $('#new-chat').addEventListener('click', resetChat);
+        $('#sidebar-toggle').addEventListener('click', () => $('.app').classList.toggle('sidebar-open'));
+
+        $('#modal').addEventListener('click', event => {
+            if (event.target.dataset.close) {
+                closeModal();
+            }
+        });
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape') {
+                closeModal();
+                $('.app').classList.remove('sidebar-open');
+            }
+        });
+    }
+
+    /* ---------------- chat ---------------- */
+
+    async function send(promptText) {
+        const input = $('#input');
+        const text = (typeof promptText === 'string' ? promptText : input.value).trim();
+        const attachments = [...state.pending];
+        if (!text && attachments.length === 0) {
+            return;
+        }
+        if (state.streaming) {
+            return;
+        }
+
+        removeEmptyState();
+        appendUserMessage(text, attachments);
+
+        input.value = '';
+        autoGrow();
+        state.pending = [];
+        renderAttachmentChips();
+
+        const ctx = createAssistantMessage();
+        state.streaming = true;
+        state.abort = new AbortController();
+        setComposerState();
+
+        try {
+            const response = await fetch('/api/chat/stream', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: text, threadId: state.threadId, attachmentIds: attachments.map(a => a.id) }),
+                signal: state.abort.signal,
+            });
+
+            if (!response.ok) {
+                let message = response.statusText;
+                try {
+                    const payload = await response.json();
+                    message = payload.message || payload.error || message;
+                } catch (ignored) { /* not json */ }
+                throw new Error(message);
+            }
+
+            await readSse(response.body, event => handleEvent(event, ctx));
+            finishMessage(ctx);
+        } catch (error) {
+            if (error.name === 'AbortError') {
+                appendError(ctx, '已停止生成');
+            } else {
+                appendError(ctx, error.message || '请求失败');
+            }
+        } finally {
+            state.streaming = false;
+            state.abort = null;
+            setComposerState();
+        }
+    }
+
+    async function readSse(stream, onEvent) {
+        if (!stream) {
+            return;
+        }
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            buffer = buffer.replace(/\r\n/g, '\n');
+            let index;
+            while ((index = buffer.indexOf('\n\n')) >= 0) {
+                const chunk = buffer.slice(0, index);
+                buffer = buffer.slice(index + 2);
+                dispatchSseChunk(chunk, onEvent);
+            }
+        }
+        if (buffer.trim()) {
+            dispatchSseChunk(buffer, onEvent);
+        }
+    }
+
+    function dispatchSseChunk(chunk, onEvent) {
+        const data = chunk.split('\n')
+            .filter(line => line.startsWith('data:'))
+            .map(line => line.slice(5).replace(/^ /, ''))
+            .join('\n');
+        if (!data) {
+            return;
+        }
+        try {
+            onEvent(JSON.parse(data));
+        } catch (error) {
+            console.warn('Unparsable SSE chunk', chunk);
+        }
+    }
+
+    function handleEvent(event, ctx) {
+        switch (event.type) {
+            case 'start':
+                if (event.threadId && event.threadId !== state.threadId) {
+                    state.threadId = event.threadId;
+                    saveThreadId(state.threadId);
+                    updateSessionLabel();
+                }
+                break;
+            case 'delta':
+                appendDelta(ctx, event.text || '');
+                break;
+            case 'reasoning':
+                appendReasoning(ctx, event.text || '');
+                break;
+            case 'tool_call':
+                addToolCall(ctx, event);
+                break;
+            case 'tool_result':
+                addToolResult(ctx, event);
+                break;
+            case 'done':
+                finishMessage(ctx);
+                break;
+            case 'error':
+                appendError(ctx, event.message || 'Agent 执行失败');
+                break;
+            default:
+                break;
+        }
+    }
+
+    function createAssistantMessage() {
+        const message = document.createElement('div');
+        message.className = 'msg assistant';
+        message.innerHTML = `
+            <div class="avatar">AI</div>
+            <div class="bubble">
+                <div class="content"><span class="typing"><span></span><span></span><span></span></span></div>
+                <div class="tool-events"></div>
+            </div>`;
+        $('#messages').append(message);
+        scrollToBottom();
+        return {
+            message,
+            bubble: $('.bubble', message),
+            content: $('.content', message),
+            tools: $('.tool-events', message),
+            text: '',
+            toolsByName: new Map(),
+            reasoning: null,
+            renderPending: false,
+            finished: false,
+        };
+    }
+
+    function appendDelta(ctx, text) {
+        if (!text) {
+            return;
+        }
+        if (!ctx.text) {
+            ctx.content.innerHTML = '';
+            ctx.bubble.classList.add('streaming');
+        }
+        ctx.text += text;
+        scheduleRender(ctx);
+    }
+
+    function scheduleRender(ctx) {
+        if (ctx.renderPending) {
+            return;
+        }
+        ctx.renderPending = true;
+        const render = () => {
+            ctx.renderPending = false;
+            ctx.content.innerHTML = renderMarkdown(ctx.text);
+            scrollToBottom();
+        };
+        if (window.requestAnimationFrame) {
+            window.requestAnimationFrame(render);
+        } else {
+            setTimeout(render, 16);
+        }
+    }
+
+    function appendReasoning(ctx, text) {
+        if (!ctx.reasoning) {
+            const details = document.createElement('details');
+            details.className = 'reasoning';
+            details.innerHTML = '<summary>思考过程</summary><div></div>';
+            ctx.bubble.insertBefore(details, ctx.content);
+            ctx.reasoning = $('div', details);
+        }
+        ctx.reasoning.textContent += text;
+    }
+
+    function addToolCall(ctx, event) {
+        const chip = document.createElement('div');
+        chip.className = 'tool-chip';
+        const args = formatToolArgs(event.arguments);
+        chip.innerHTML = `
+            <div class="tool-chip-head">
+                <span class="status-dot"></span>
+                <span class="tool-name">${escapeHtml(event.name || 'tool')}</span>
+                <span class="tool-args">${escapeHtml(args)}</span>
+            </div>`;
+        ctx.tools.append(chip);
+        if (!ctx.toolsByName.has(event.name)) {
+            ctx.toolsByName.set(event.name, []);
+        }
+        ctx.toolsByName.get(event.name).push(chip);
+        scrollToBottom();
+    }
+
+    function addToolResult(ctx, event) {
+        const chips = ctx.toolsByName.get(event.name) || [];
+        const chip = [...chips].reverse().find(item => !item.classList.contains('done'));
+        if (!chip) {
+            return;
+        }
+        chip.classList.add('done');
+        const preview = event.preview || '';
+        if (preview && !/^exitCode:\s*0/.test(preview)) {
+            chip.classList.add('failed');
+        }
+        const details = document.createElement('details');
+        details.innerHTML = `<summary>查看输出</summary><pre>${escapeHtml(preview)}</pre>`;
+        chip.append(details);
+        scrollToBottom();
+    }
+
+    function appendError(ctx, message) {
+        ctx.bubble.classList.remove('streaming');
+        if (!ctx.content.textContent.trim()) {
+            ctx.content.innerHTML = '';
+        }
+        const error = document.createElement('div');
+        error.className = 'error-text';
+        error.textContent = '错误：' + message;
+        ctx.bubble.append(error);
+        ctx.finished = true;
+        scrollToBottom();
+    }
+
+    function finishMessage(ctx) {
+        if (ctx.finished) {
+            return;
+        }
+        ctx.finished = true;
+        ctx.bubble.classList.remove('streaming');
+        if (ctx.text) {
+            ctx.content.innerHTML = renderMarkdown(ctx.text);
+        }
+        const typing = $('.typing', ctx.content);
+        if (typing) {
+            typing.remove();
+        }
+        if (!ctx.text && !ctx.tools.children.length) {
+            const note = document.createElement('div');
+            note.className = 'file-meta';
+            note.textContent = 'Agent 没有返回内容。';
+            ctx.content.append(note);
+        }
+        scrollToBottom();
+    }
+
+    function appendUserMessage(text, attachments) {
+        const message = document.createElement('div');
+        message.className = 'msg user';
+        const attachmentLine = attachments.length
+            ? `<div class="file-meta" style="margin-top:7px">附件：${attachments.map(a => escapeHtml(a.name)).join('、')}</div>`
+            : '';
+        message.innerHTML = `
+            <div class="avatar">你</div>
+            <div class="bubble">
+                <div>${renderMarkdown(text || '（仅附件）')}</div>
+                ${attachmentLine}
+            </div>`;
+        $('#messages').append(message);
+        scrollToBottom();
+    }
+
+    function removeEmptyState() {
+        const empty = $('#empty-state');
+        if (empty) {
+            empty.remove();
+        }
+    }
+
+    function restoreEmptyState() {
+        const messages = $('#messages');
+        messages.innerHTML = '';
+        if (state.emptyTemplate) {
+            messages.append(state.emptyTemplate.cloneNode(true));
+        }
+    }
+
+    function resetChat() {
+        if (state.streaming) {
+            state.abort?.abort();
+        }
+        state.threadId = newThreadId();
+        saveThreadId(state.threadId);
+        state.pending = [];
+        renderAttachmentChips();
+        restoreEmptyState();
+        updateSessionLabel();
+        $('#input').focus();
+        toast('已开始新会话');
+    }
+
+    function setComposerState() {
+        const button = $('#send-btn');
+        $('#input').disabled = state.streaming;
+        $('#attach-btn').disabled = state.streaming;
+        button.disabled = false;
+        button.innerHTML = state.streaming ? icons.stop : icons.send;
+        button.title = state.streaming ? '停止' : '发送';
+        if (!state.streaming) {
+            $('#input').focus();
+        }
+    }
+
+    function autoGrow() {
+        const input = $('#input');
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 170) + 'px';
+    }
+
+    function scrollToBottom() {
+        const messages = $('#messages');
+        messages.scrollTop = messages.scrollHeight;
+    }
+
+    /* ---------------- skills ---------------- */
+
+    async function loadSkills() {
+        const list = $('#skill-list');
+        try {
+            state.skills = await api('/api/skills');
+            list.innerHTML = '';
+            if (!state.skills.length) {
+                list.innerHTML = '<div class="empty-hint">未发现 skill。在 ./skills 下创建 &lt;目录&gt;/SKILL.md，然后点右上角刷新。</div>';
+                return;
+            }
+            for (const skill of state.skills) {
+                const item = document.createElement('div');
+                item.className = 'skill-item';
+                item.innerHTML = `
+                    <div class="skill-name">${escapeHtml(skill.name)}
+                        ${skill.scripts.length ? `<span class="script-badge">${skill.scripts.length} scripts</span>` : ''}
+                    </div>
+                    <div class="skill-desc">${escapeHtml(skill.description || '（无描述）')}</div>`;
+                item.addEventListener('click', () => openSkill(skill.name));
+                list.append(item);
+            }
+        } catch (error) {
+            list.innerHTML = `<div class="empty-hint">加载失败：${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    async function openSkill(name) {
+        try {
+            const detail = await api('/api/skills/' + encodeURIComponent(name));
+            const scripts = (detail.scripts || []).map(script => `
+                <div class="script-row">
+                    <span>${escapeHtml(script.path)}</span>
+                    <span class="type">${escapeHtml(script.type)}</span>
+                </div>`).join('');
+            const body = `
+                <div class="file-meta" style="margin-bottom:10px">${escapeHtml(detail.description || '')}</div>
+                ${scripts ? `<h3>Scripts</h3>${scripts}` : ''}
+                <h3>SKILL.md</h3>
+                <div>${renderMarkdown(detail.instructions || '')}</div>`;
+            openModal(name, body);
+        } catch (error) {
+            toast('无法读取 skill：' + error.message, true);
+        }
+    }
+
+    async function reloadSkills() {
+        const button = $('#reload-skills');
+        button.classList.add('spinning');
+        try {
+            const result = await api('/api/skills/reload', { method: 'POST' });
+            await loadSkills();
+            toast(`已重新加载 ${result.count} 个 skill`);
+        } catch (error) {
+            toast('重新加载失败：' + error.message, true);
+        } finally {
+            button.classList.remove('spinning');
+        }
+    }
+
+    /* ---------------- mcp ---------------- */
+
+    async function loadMcpTools() {
+        const list = $('#mcp-list');
+        try {
+            const data = await api('/api/mcp/tools');
+            $('#mcp-count').textContent = String((data.tools || []).length);
+            list.innerHTML = '';
+            if (!data.tools || !data.tools.length) {
+                list.innerHTML = `<div class="empty-hint">${escapeHtml(data.hint || '暂无 MCP 工具')}</div>`;
+                return;
+            }
+            for (const tool of data.tools) {
+                const item = document.createElement('div');
+                item.className = 'mcp-item';
+                item.innerHTML = `
+                    <div class="mcp-name">${escapeHtml(tool.name)}</div>
+                    <div class="mcp-desc">${escapeHtml(tool.description || '')}</div>`;
+                list.append(item);
+            }
+        } catch (error) {
+            list.innerHTML = `<div class="empty-hint">加载失败：${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    /* ---------------- files ---------------- */
+
+    async function loadFiles() {
+        try {
+            state.files = await api('/api/files');
+            renderFiles();
+        } catch (error) {
+            $('#file-list').innerHTML = `<div class="empty-hint">加载失败：${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    function renderFiles() {
+        const list = $('#file-list');
+        $('#file-count').textContent = String(state.files.length);
+        list.innerHTML = '';
+        for (const file of state.files) {
+            const item = document.createElement('div');
+            item.className = 'file-item';
+            const thumb = file.kind === 'IMAGE'
+                ? `<img class="file-thumb" src="${file.url}" alt="">`
+                : `<div class="file-thumb">${escapeHtml(kindLabel(file.kind))}</div>`;
+            item.innerHTML = `
+                ${thumb}
+                <div class="file-info">
+                    <div class="file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
+                    <div class="file-meta">${formatSize(file.size)}${file.parsed ? '' : ' · 未解析'}</div>
+                </div>
+                <button class="file-add" title="添加到对话">+</button>`;
+            item.addEventListener('click', () => previewFile(file));
+            $('.file-add', item).addEventListener('click', event => {
+                event.stopPropagation();
+                addPending(file);
+            });
+            list.append(item);
+        }
+        if (!state.files.length) {
+            list.innerHTML = '<div class="empty-hint">还没有上传文件。</div>';
+        }
+    }
+
+    async function uploadFiles(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length || state.uploading) {
+            return;
+        }
+        state.uploading = true;
+        const form = new FormData();
+        files.forEach(file => form.append('files', file));
+        try {
+            const views = await api('/api/files', { method: 'POST', body: form });
+            views.forEach(view => addPending(view));
+            await loadFiles();
+            toast(`已上传 ${views.length} 个文件`);
+        } catch (error) {
+            toast('上传失败：' + error.message, true);
+        } finally {
+            state.uploading = false;
+        }
+    }
+
+    function addPending(file) {
+        if (state.pending.some(item => item.id === file.id)) {
+            toast('该文件已在附件列表中');
+            return;
+        }
+        state.pending.push(file);
+        renderAttachmentChips();
+    }
+
+    function renderAttachmentChips() {
+        const container = $('#attachment-chips');
+        container.innerHTML = '';
+        for (const file of state.pending) {
+            const chip = document.createElement('div');
+            chip.className = 'att-chip';
+            chip.innerHTML = `<span>${escapeHtml(file.name)}</span>`;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.textContent = '×';
+            remove.title = '移除';
+            remove.addEventListener('click', () => {
+                state.pending = state.pending.filter(item => item.id !== file.id);
+                renderAttachmentChips();
+            });
+            chip.append(remove);
+            container.append(chip);
+        }
+    }
+
+    async function previewFile(file) {
+        try {
+            const data = await api('/api/files/' + encodeURIComponent(file.id));
+            let body;
+            if (file.kind === 'IMAGE') {
+                body = `<img src="${file.url}" alt="${escapeHtml(file.name)}">
+                        <div class="file-meta" style="margin-top:10px">${escapeHtml(data.text || '')}</div>`;
+            } else {
+                const text = data.text || '';
+                body = `<div class="file-meta" style="margin-bottom:10px">${escapeHtml(file.summary || '')}</div>
+                        <pre>${escapeHtml(text || '（没有提取到文本内容）')}</pre>`;
+            }
+            openModal(file.name, body);
+        } catch (error) {
+            toast('无法读取文件：' + error.message, true);
+        }
+    }
+
+    /* ---------------- status / helpers ---------------- */
+
+    async function loadStatus() {
+        try {
+            const status = await api('/api/status');
+            $('#model-name').textContent = status.model || 'unknown';
+            $('#model-pill').title = `skills: ${status.skills} · mcp tools: ${status.mcpTools}`;
+        } catch (error) {
+            $('#model-name').textContent = 'offline';
+        }
+    }
+
+    async function api(url, options = {}) {
+        const response = await fetch(url, options);
+        if (!response.ok) {
+            let message = response.statusText || ('HTTP ' + response.status);
+            try {
+                const payload = await response.json();
+                message = payload.message || payload.error || message;
+            } catch (ignored) { /* not json */ }
+            throw new Error(message);
+        }
+        if (response.status === 204) {
+            return null;
+        }
+        return response.json();
+    }
+
+    function openModal(title, html) {
+        $('#modal-title').textContent = title;
+        $('#modal-body').innerHTML = html;
+        $('#modal').hidden = false;
+    }
+
+    function closeModal() {
+        $('#modal').hidden = true;
+    }
+
+    let toastTimer;
+    function toast(message, isError = false) {
+        const element = $('#toast');
+        element.textContent = message;
+        element.classList.toggle('error', isError);
+        element.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+            element.hidden = true;
+        }, 2800);
+    }
+
+    function kindLabel(kind) {
+        switch (kind) {
+            case 'PDF': return 'PDF';
+            case 'DOCX': return 'DOC';
+            case 'XLSX': return 'XLS';
+            case 'IMAGE': return 'IMG';
+            case 'TEXT': return 'TXT';
+            default: return 'BIN';
+        }
+    }
+
+    function formatSize(bytes) {
+        if (bytes < 1024) {
+            return bytes + ' B';
+        }
+        if (bytes < 1024 * 1024) {
+            return (bytes / 1024).toFixed(1) + ' KB';
+        }
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function formatToolArgs(raw) {
+        if (!raw) {
+            return '';
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            const parts = [];
+            for (const [key, value] of Object.entries(parsed)) {
+                const text = typeof value === 'string' ? value : JSON.stringify(value);
+                parts.push(`${key}=${text}`);
+            }
+            const joined = parts.join(' ');
+            return joined.length > 80 ? joined.slice(0, 80) + '…' : joined;
+        } catch (error) {
+            return String(raw).slice(0, 80);
+        }
+    }
+
+    function renderMarkdown(source) {
+        if (!source) {
+            return '';
+        }
+        const segments = String(source).split('```');
+        return segments.map((segment, index) => {
+            if (index % 2 === 1) {
+                const newline = segment.indexOf('\n');
+                const code = newline >= 0 ? segment.slice(newline + 1) : segment;
+                return `<pre><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`;
+            }
+            let html = escapeHtml(segment);
+            html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+            html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+            html = html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+                '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+            html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+            html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+            html = html.replace(/(^|\n)((?:- .*(?:\n|$))+)/g, (match, prefix, block) => {
+                const items = block.trim().split('\n')
+                    .map(line => `<li>${line.replace(/^- /, '')}</li>`)
+                    .join('');
+                return prefix + '<ul>' + items + '</ul>';
+            });
+            return html.replace(/\n/g, '<br>');
+        }).join('');
+    }
+
+    function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, character => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;',
+        }[character]));
+    }
+
+    function newThreadId() {
+        const random = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2))
+            .replace(/-/g, '');
+        return 'web-' + random;
+    }
+
+    function loadThreadId() {
+        const stored = localStorage.getItem('agentStudio.threadId');
+        if (stored && /^[A-Za-z0-9_-]{1,64}$/.test(stored)) {
+            return stored;
+        }
+        const created = newThreadId();
+        localStorage.setItem('agentStudio.threadId', created);
+        return created;
+    }
+
+    function saveThreadId(threadId) {
+        localStorage.setItem('agentStudio.threadId', threadId);
+    }
+
+    function updateSessionLabel() {
+        $('#session-label').textContent = '会话 ' + state.threadId.slice(-6);
+    }
+})();
