@@ -2,6 +2,7 @@ package com.agentstudio.finxscope.web;
 
 import java.io.IOException;
 
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.core.TraceContext;
 import com.agentstudio.finxscope.core.TraceContextHolder;
 import com.agentstudio.finxscope.observability.MetricsRegistry;
@@ -26,14 +27,16 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class FinXScopeFilter extends OncePerRequestFilter {
 
     private final MetricsRegistry metrics;
+    private final FinXScopeModeService modeService;
 
-    public FinXScopeFilter(MetricsRegistry metrics) {
+    public FinXScopeFilter(MetricsRegistry metrics, FinXScopeModeService modeService) {
         this.metrics = metrics;
+        this.modeService = modeService;
     }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !request.getRequestURI().startsWith("/api/");
+        return !request.getRequestURI().startsWith("/api/") || modeService.isNormal();
     }
 
     @Override

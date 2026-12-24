@@ -198,7 +198,7 @@ cd ../..
 | `ai.skills.timeout-seconds` | - | `60` | 脚本默认超时 |
 | `ai.files.dir` | `FILES_DIR` | `./data/uploads` | 上传目录 |
 | `spring.ai.mcp.client.enabled` | `MCP_ENABLED` | `false` | MCP 客户端开关 |
-| `ai.finxscope.enabled` | `FINXSCOPE_ENABLED` | `true` | FinXScope 底座总开关（关闭后回退原聊天链路） |
+| `ai.finxscope.enabled` | `FINXSCOPE_ENABLED` | `true` | 启动时默认模式：`true`=FinXScope 模式，`false`=普通模式（运行中可在页面右上角或 API 切换） |
 | `ai.finxscope.data-dir` | `FINXSCOPE_DATA_DIR` | `./data/finxscope` | 审计 / 记忆 / Todo 数据目录 |
 | `ai.finxscope.intent.tree-file` | `FINXSCOPE_INTENT_TREE` | `./finxscope/intent-tree.yml` | 意图树文件 |
 | `ai.finxscope.security.mode` | `FINXSCOPE_PERMISSION_MODE` | `FILTER` | 技能权限模式：`NONE` / `FILTER` / `REJECT` |
@@ -394,6 +394,8 @@ await server.connect(new StdioServerTransport());
 | GET | `/api/files/{id}/raw` | 原始文件（图片预览用） |
 | POST | `/api/finxscope/chat/stream` | AG-UI 协议 SSE 聊天（`RUN_STARTED` / `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `RUN_FINISHED` / `RUN_ERROR`） |
 | GET | `/api/finxscope/overview` | FinXScope 各层状态、计数与指标 |
+| GET / POST | `/api/finxscope/mode` | 查看当前模式 / 切换模式（body: `{"mode":"normal"\|"finxscope"}`） |
+| POST | `/api/finxscope/mode/toggle` | 一键在普通模式与 FinXScope 模式之间切换 |
 | POST | `/api/finxscope/intent/analyze` | 意图分析（实体 / 改写 / 意图 / 技能映射） |
 | GET / PUT | `/api/finxscope/intent/tree` | 读取 / 更新意图树（版本递增并落盘） |
 | GET | `/api/finxscope/intent/versions` | 意图树历史版本 |
@@ -428,7 +430,7 @@ SSE 事件（事件名 `message`，data 为 JSON；旧接口事件结构保持�
 3. 每次请求构建 `UserMessage`：文本 + 选中的技能说明 + `[FinXScope 会话上下文]` / `[FinXScope 记忆上下文]` + 解析后的附件文本 + 图片 `Media`，以 `threadId` 作为 `RunnableConfig` 的会话 ID，因此同一 `threadId` 会持续记住上下文。
 4. 通过 `agent.stream(...)` 订阅 `StreamingOutput`，把模型增量、工具调用、工具结果转成事件；网关负责转成旧版 SSE 事件或 AG-UI 协议事件推给浏览器。
 5. 技能目录或 YAML 技能变化后，下一次对话检测到版本变化会重建 Agent（工具列表和系统指令可能已变），但复用同一个 `MemorySaver`，历史不丢。
-6. 设置 `ai.finxscope.enabled=false` 可关闭底座，`/api/chat/stream` 会回退到原始 `AgentService.stream`。
+6. 运行模式可在页面右上角一键切换（或调用 `POST /api/finxscope/mode`）：**FinXScope 模式**走完整网关链路；**普通模式**下聊天直接走原始 `AgentService.stream`，不经过安全 / 意图 / 记忆 / 审计链路，Agent 使用原始系统指令且不加载 YAML 声明式技能与 TodoList 工具。`ai.finxscope.enabled` 决定启动时的默认模式。
 
 ## 常见问题
 

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.config.FinXScopeProperties;
 import com.agentstudio.skill.SkillProperties;
 import com.agentstudio.skill.SkillRegistry;
@@ -46,11 +47,12 @@ class DeclarativeSkillRegistryTest {
 
         SkillProperties skillProperties = new SkillProperties();
         skillProperties.setDir(skillsDir);
-        SkillRegistry registry = new SkillRegistry(skillProperties);
-        registry.init();
-
         FinXScopeProperties finxProperties = new FinXScopeProperties();
         finxProperties.setDeclarativeSkillsFile(yamlFile.toString());
+        FinXScopeModeService modeService = new FinXScopeModeService(finxProperties);
+        SkillRegistry registry = new SkillRegistry(skillProperties, modeService);
+        registry.init();
+
         DeclarativeSkillRegistry declarative = new DeclarativeSkillRegistry(finxProperties, registry);
         declarative.init();
 
@@ -62,5 +64,15 @@ class DeclarativeSkillRegistryTest {
 
         assertThat(declarative.reload()).isEqualTo(1);
         assertThat(registry.list()).hasSize(2);
+
+        // Normal mode only exposes directory skills; FinXScope mode shows all three layers.
+        modeService.set(FinXScopeModeService.Mode.NORMAL);
+        assertThat(registry.list()).hasSize(1);
+        assertThat(registry.find("compliance-note")).isEmpty();
+        assertThat(registry.promptIndex()).doesNotContain("compliance-note");
+
+        modeService.set(FinXScopeModeService.Mode.FINXSCOPE);
+        assertThat(registry.list()).hasSize(2);
+        assertThat(registry.find("compliance-note")).isPresent();
     }
 }

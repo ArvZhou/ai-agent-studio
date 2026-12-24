@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import com.agentstudio.finxscope.config.FinXScopeModeService;
+import com.agentstudio.finxscope.config.FinXScopeProperties;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -35,7 +38,7 @@ class SkillRegistryTest {
 
         SkillProperties properties = new SkillProperties();
         properties.setDir(temp);
-        SkillRegistry registry = new SkillRegistry(properties);
+        SkillRegistry registry = new SkillRegistry(properties, new FinXScopeModeService(new FinXScopeProperties()));
         registry.init();
 
         assertThat(registry.list()).hasSize(1);
@@ -57,7 +60,7 @@ class SkillRegistryTest {
 
         SkillProperties properties = new SkillProperties();
         properties.setDir(temp);
-        SkillRegistry registry = new SkillRegistry(properties);
+        SkillRegistry registry = new SkillRegistry(properties, new FinXScopeModeService(new FinXScopeProperties()));
         registry.init();
 
         assertThat(registry.find("plain-skill")).isPresent();
@@ -71,7 +74,7 @@ class SkillRegistryTest {
 
         SkillProperties properties = new SkillProperties();
         properties.setDir(temp);
-        SkillRegistry registry = new SkillRegistry(properties);
+        SkillRegistry registry = new SkillRegistry(properties, new FinXScopeModeService(new FinXScopeProperties()));
         registry.init();
 
         int version = registry.version();

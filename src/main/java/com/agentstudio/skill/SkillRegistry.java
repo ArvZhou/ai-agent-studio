@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
 
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,14 +34,16 @@ public class SkillRegistry {
     private static final String SKILL_FILE = "SKILL.md";
 
     private final SkillProperties properties;
+    private final FinXScopeModeService modeService;
     private final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
 
     private volatile Map<String, Skill> directorySkills = Map.of();
     private volatile Map<String, Skill> declarativeSkills = Map.of();
     private volatile int version;
 
-    public SkillRegistry(SkillProperties properties) {
+    public SkillRegistry(SkillProperties properties, FinXScopeModeService modeService) {
         this.properties = properties;
+        this.modeService = modeService;
     }
 
     @PostConstruct
@@ -105,7 +108,7 @@ public class SkillRegistry {
     }
 
     private Map<String, Skill> allSkills() {
-        if (declarativeSkills.isEmpty()) {
+        if (declarativeSkills.isEmpty() || modeService.isNormal()) {
             return directorySkills;
         }
         Map<String, Skill> merged = new LinkedHashMap<>(declarativeSkills);

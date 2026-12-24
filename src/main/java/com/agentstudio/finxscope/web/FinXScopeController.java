@@ -8,6 +8,7 @@ import java.util.Map;
 import com.agentstudio.agent.ChatRequest;
 import com.agentstudio.config.AgentProperties;
 import com.agentstudio.finxscope.audit.AuditService;
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.config.FinXScopeProperties;
 import com.agentstudio.finxscope.core.TraceContextHolder;
 import com.agentstudio.finxscope.gateway.FinXScopeGateway;
@@ -46,6 +47,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 public class FinXScopeController {
 
     private final FinXScopeProperties properties;
+    private final FinXScopeModeService modeService;
     private final IntentEngine intentEngine;
     private final IntentTreeStore intentTreeStore;
     private final MemoryManager memoryManager;
@@ -62,6 +64,7 @@ public class FinXScopeController {
     private final WorkflowEngine workflowEngine;
 
     public FinXScopeController(FinXScopeProperties properties,
+                               FinXScopeModeService modeService,
                                IntentEngine intentEngine,
                                IntentTreeStore intentTreeStore,
                                MemoryManager memoryManager,
@@ -77,6 +80,7 @@ public class FinXScopeController {
                                AgentProperties agentProperties,
                                WorkflowEngine workflowEngine) {
         this.properties = properties;
+        this.modeService = modeService;
         this.intentEngine = intentEngine;
         this.intentTreeStore = intentTreeStore;
         this.memoryManager = memoryManager;
@@ -93,50 +97,76 @@ public class FinXScopeController {
         this.workflowEngine = workflowEngine;
     }
 
+    @GetMapping("/mode")
+    public Map<String, Object> currentMode() {
+        return modePayload(modeService.current());
+    }
+
+    @PostMapping("/mode")
+    public Map<String, Object> switchMode(@RequestBody ModeRequest request) {
+        return modePayload(modeService.set(request.getMode()));
+    }
+
+    @PostMapping("/mode/toggle")
+    public Map<String, Object> toggleMode() {
+        return modePayload(modeService.toggle());
+    }
+
+    private static Map<String, Object> modePayload(FinXScopeModeService.Mode mode) {
+        boolean finxscope = mode == FinXScopeModeService.Mode.FINXSCOPE;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("mode", mode.wireValue());
+        out.put("finxscope", finxscope);
+        out.put("label", finxscope ? "FinXScope 模式" : "普通模式");
+        return out;
+    }
+
     @GetMapping("/overview")
     public Map<String, Object> overview() {
+        boolean active = modeService.isFinXScope();
         List<Skill> skills = skillRegistry.list();
         int scriptSkills = (int) skills.stream().filter(skill -> !skill.scripts().isEmpty()).count();
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("name", "FinXScope");
         out.put("mode", "local-foundation");
-        out.put("enabled", properties.isEnabled());
+        out.put("runtimeMode", modeService.current().wireValue());
+        out.put("enabled", active);
         out.put("version", "2.0-local");
         out.put("traceId", TraceContextHolder.current() == null ? "" : TraceContextHolder.current().traceId());
 
         List<Map<String, Object>> layers = new ArrayList<>();
-        layers.add(layer("gateway", "接入网关引擎", properties.isEnabled(),
+        layers.add(layer("gateway", "接入网关引擎", active,
                 mapOf("protocols", List.of("legacy-sse", "ag-ui"),
                         "maxInputChars", properties.getGateway().getMaxInputChars())));
-        layers.add(layer("intent", "意图引擎", properties.getIntent().isEnabled(),
+        layers.add(layer("intent", "意图引擎", active && properties.getIntent().isEnabled(),
                 mapOf("treeVersion", intentTreeStore.current().getVersion(),
                         "roots", intentTreeStore.current().getRoots().size(),
                         "autoRouteSkill", properties.getIntent().isAutoRouteSkill())));
-        layers.add(layer("runtime", "统一执行引擎", properties.isEnabled(),
+        layers.add(layer("runtime", "统一执行引擎", active,
                 mapOf("agent", agentProperties.getName(),
                         "maxModelCalls", agentProperties.getMaxModelCalls(),
                         "strategies", workflowEngine.strategies())));
-        layers.add(layer("memory", "三层记忆系统", properties.getMemory().isEnabled(),
+        layers.add(layer("memory", "三层记忆系统", active && properties.getMemory().isEnabled(),
                 mapOf("sessions", memoryManager.shortTermMemory().sessionCount(),
                         "turns", memoryManager.shortTermMemory().totalTurns(),
                         "ltmEntries", memoryManager.longTermMemory().size(),
                         "profiles", memoryManager.profileService().count(),
                         "asyncWrite", properties.getMemory().isAsyncWrite())));
-        layers.add(layer("skill", "三层技能体系", true,
+        layers.add(layer("skill", "三层技能体系", active,
                 mapOf("total", skills.size(),
                         "scriptSkills", scriptSkills,
-                        "declarativeSkills", declarativeSkillRegistry.size(),
+                        "declarativeSkills", active ? declarativeSkillRegistry.size() : 0,
                         "declarativeVersion", declarativeSkillRegistry.version())));
-        layers.add(layer("security", "安全合规", properties.getSecurity().isEnabled(),
+        layers.add(layer("security", "安全合规", active && properties.getSecurity().isEnabled(),
                 mapOf("permissionMode", permissionService.mode(),
                         "blockPromptInjection", properties.getSecurity().isBlockPromptInjection(),
                         "sensitiveWords", properties.getSecurity().getSensitiveWords().size())));
-        layers.add(layer("observability", "可观测性", true,
+        layers.add(layer("observability", "可观测性", active,
                 mapOf("auditEntries", auditService.size(),
                         "events", bizLogger.size(),
                         "metricsEnabled", properties.isMetricsEnabled())));
-        layers.add(layer("todo", "TodoList 任务管理", properties.getTodo().isEnabled(),
+        layers.add(layer("todo", "TodoList 任务管理", active && properties.getTodo().isEnabled(),
                 mapOf("lists", todoListService.count(),
                         "maxSteps", properties.getTodo().getMaxSteps())));
         out.put("layers", layers);
@@ -284,6 +314,18 @@ public class FinXScopeController {
             out.put(String.valueOf(pairs[i]), pairs[i + 1]);
         }
         return out;
+    }
+
+    public static class ModeRequest {
+        private String mode;
+
+        public String getMode() {
+            return mode;
+        }
+
+        public void setMode(String mode) {
+            this.mode = mode;
+        }
     }
 
     public static class TextRequest {

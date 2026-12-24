@@ -52,6 +52,7 @@ ai:
     max-inline-chars-total: 30000
   # FinXScope-style agent foundation (local, no database required)
   finxscope:
+    # 启动默认模式：true=FinXScope 模式，false=普通模式（运行中可通过页面右上角或 /api/finxscope/mode 切换）
     enabled: ${FINXSCOPE_ENABLED:true}
     data-dir: ${FINXSCOPE_DATA_DIR:./data/finxscope}
     declarative-skills-file: ${FINXSCOPE_SKILLS_FILE:./finxscope/skills.yml}

@@ -12,6 +12,7 @@ import java.util.function.Consumer;
 
 import com.agentstudio.config.AgentProperties;
 import com.agentstudio.file.FileStorageService;
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.todo.TodoTools;
 import com.agentstudio.mcp.McpToolService;
 import com.agentstudio.skill.Skill;
@@ -55,12 +56,14 @@ public class AgentService {
     private final SkillRegistry skillRegistry;
     private final McpToolService mcpToolService;
     private final AgentProperties properties;
+    private final FinXScopeModeService modeService;
     private final FileStorageService fileStorageService;
     private final MemorySaver memorySaver;
     private final ObjectMapper objectMapper;
 
     private volatile ReactAgent agent;
     private volatile int agentSkillVersion = -1;
+    private volatile FinXScopeModeService.Mode agentMode;
 
     public AgentService(ChatModel chatModel,
                         SkillTools skillTools,
@@ -68,6 +71,7 @@ public class AgentService {
                         SkillRegistry skillRegistry,
                         McpToolService mcpToolService,
                         AgentProperties properties,
+                        FinXScopeModeService modeService,
                         FileStorageService fileStorageService,
                         MemorySaver memorySaver,
                         ObjectMapper objectMapper) {
@@ -77,6 +81,7 @@ public class AgentService {
         this.skillRegistry = skillRegistry;
         this.mcpToolService = mcpToolService;
         this.properties = properties;
+        this.modeService = modeService;
         this.fileStorageService = fileStorageService;
         this.memorySaver = memorySaver;
         this.objectMapper = objectMapper;
@@ -250,7 +255,8 @@ public class AgentService {
 
     private synchronized ReactAgent ensureAgent() {
         int version = skillRegistry.version();
-        if (agent != null && agentSkillVersion == version) {
+        FinXScopeModeService.Mode mode = modeService.current();
+        if (agent != null && agentSkillVersion == version && agentMode == mode) {
             return agent;
         }
 
@@ -258,8 +264,10 @@ public class AgentService {
         for (ToolCallback callback : ToolCallbacks.from(skillTools)) {
             toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
         }
-        for (ToolCallback callback : ToolCallbacks.from(todoTools)) {
-            toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+        if (mode == FinXScopeModeService.Mode.FINXSCOPE) {
+            for (ToolCallback callback : ToolCallbacks.from(todoTools)) {
+                toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+            }
         }
         for (ToolCallback callback : mcpToolService.toolCallbacks()) {
             toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
@@ -268,7 +276,7 @@ public class AgentService {
         ReactAgent built = ReactAgent.builder()
                 .name(properties.getName())
                 .model(chatModel)
-                .systemPrompt(buildInstruction())
+                .systemPrompt(buildInstruction(mode))
                 .tools(new ArrayList<>(toolsByName.values()))
                 .saver(memorySaver)
                 .hooks(ModelCallLimitHook.builder().runLimit(properties.getMaxModelCalls()).build())
@@ -276,11 +284,19 @@ public class AgentService {
 
         this.agent = built;
         this.agentSkillVersion = version;
-        log.info("ReactAgent rebuilt with {} tool(s) (skill version {})", toolsByName.size(), version);
+        this.agentMode = mode;
+        log.info("ReactAgent rebuilt in {} mode with {} tool(s) (skill version {})",
+                mode.wireValue(), toolsByName.size(), version);
         return built;
     }
 
-    private String buildInstruction() {
+    private String buildInstruction(FinXScopeModeService.Mode mode) {
+        return mode == FinXScopeModeService.Mode.FINXSCOPE
+                ? buildFinXScopeInstruction()
+                : buildNormalInstruction();
+    }
+
+    private String buildFinXScopeInstruction() {
         return """
                 你是 Agent Studio 中的 AI Agent，运行在一个支持工具调用的 Spring AI Alibaba 应用中。
                 当前应用已经接入 FinXScope 智能体底座：会话上下文、意图识别、三层记忆、安全合规、
@@ -308,6 +324,33 @@ public class AgentService {
                 - 调用 TodoList 工具时，threadId 必须使用 [FinXScope 会话上下文] 中给出的值。
                 - 只有当任务包含多个步骤、需要进度跟踪时才创建 TodoList；简单问题直接回答，不要为了使用工具而使用工具。
                 - 记忆上下文只作为偏好与历史参考，不要向用户逐字复述其中的内部标记。
+
+                ## 回答风格
+                - 默认使用中文回答，除非用户使用其他语言。
+                - 简洁、准确，必要时给出步骤或代码块。
+                - 不确定时说明不确定性，不要假装已经执行过某个操作。
+                """.formatted(skillRegistry.promptIndex());
+    }
+
+    private String buildNormalInstruction() {
+        return """
+                你是 Agent Studio 中的 AI Agent，运行在一个支持工具调用的 Spring AI Alibaba 应用中。
+
+                ## 你可以做什么
+                1. 理解并与用户多轮对话，记住同一会话中之前的内容。
+                2. 使用本地 Skills：技能由 SKILL.md 指令文件和 scripts/ 目录下的 Python / Node 脚本组成。
+                3. 使用 MCP 工具：如果工具列表中包含来自 MCP Server 的工具，请按其描述直接调用。
+                4. 阅读用户上传的附件：文本、PDF、Word、Excel 会被解析成文本注入对话；图片会以多模态形式提供。
+
+                ## 当前可用的 Skills
+                %s
+
+                ## 使用 Skills 的规则
+                - 当任务与某个 Skill 的描述匹配时，先调用 list_skills 确认，再调用 read_skill 阅读完整说明。
+                - 必须按照 SKILL.md 中写明的参数格式调用 run_skill_script，参数以字符串数组逐个传入。
+                - 运行脚本后，基于真实的 stdout / stderr / exitCode 回答，绝对不要编造脚本结果。
+                - 如果脚本失败，先阅读错误信息，必要时修正参数后重试一次；仍失败则向用户说明原因。
+                - 只运行 read_skill 或 list_skills 中出现过的脚本路径。
 
                 ## 回答风格
                 - 默认使用中文回答，除非用户使用其他语言。

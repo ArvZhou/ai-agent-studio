@@ -4,7 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import com.agentstudio.file.FileStorageService;
-import com.agentstudio.finxscope.config.FinXScopeProperties;
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.mcp.McpToolService;
 import com.agentstudio.skill.SkillRegistry;
 import org.springframework.beans.factory.annotation.Value;
@@ -23,12 +23,12 @@ public class StatusController {
     private final String baseUrl;
     private final String apiKey;
     private final boolean mcpEnabled;
-    private final FinXScopeProperties finXScopeProperties;
+    private final FinXScopeModeService finXScopeModeService;
 
     public StatusController(SkillRegistry skillRegistry,
                             McpToolService mcpToolService,
                             FileStorageService fileStorageService,
-                            FinXScopeProperties finXScopeProperties,
+                            FinXScopeModeService finXScopeModeService,
                             @Value("${spring.ai.openai.chat.options.model:unknown}") String model,
                             @Value("${spring.ai.openai.base-url:}") String baseUrl,
                             @Value("${spring.ai.openai.api-key:}") String apiKey,
@@ -36,7 +36,7 @@ public class StatusController {
         this.skillRegistry = skillRegistry;
         this.mcpToolService = mcpToolService;
         this.fileStorageService = fileStorageService;
-        this.finXScopeProperties = finXScopeProperties;
+        this.finXScopeModeService = finXScopeModeService;
         this.model = model;
         this.baseUrl = baseUrl;
         this.apiKey = apiKey;
@@ -55,7 +55,8 @@ public class StatusController {
         payload.put("mcpEnabled", mcpEnabled);
         payload.put("mcpTools", mcpToolService.listTools().size());
         payload.put("files", fileStorageService.list().size());
-        payload.put("finxscope", finXScopeProperties.isEnabled() ? "local-foundation" : "disabled");
+        payload.put("mode", finXScopeModeService.current().wireValue());
+        payload.put("finxscope", finXScopeModeService.isFinXScope() ? "local-foundation" : "disabled");
         return payload;
     }
 

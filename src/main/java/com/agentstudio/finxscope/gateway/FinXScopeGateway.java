@@ -14,6 +14,7 @@ import com.agentstudio.agent.AgentService;
 import com.agentstudio.agent.ChatRequest;
 import com.agentstudio.finxscope.audit.AuditRecord;
 import com.agentstudio.finxscope.audit.AuditService;
+import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.config.FinXScopeProperties;
 import com.agentstudio.finxscope.core.TraceContext;
 import com.agentstudio.finxscope.core.TraceContextHolder;
@@ -47,6 +48,7 @@ public class FinXScopeGateway {
     private static final String AGENT_NAME = "studio-agent";
 
     private final FinXScopeProperties properties;
+    private final FinXScopeModeService modeService;
     private final InputSecurityGuard securityGuard;
     private final PermissionService permissionService;
     private final IntentEngine intentEngine;
@@ -59,6 +61,7 @@ public class FinXScopeGateway {
     private final ObjectMapper objectMapper;
 
     public FinXScopeGateway(FinXScopeProperties properties,
+                            FinXScopeModeService modeService,
                             InputSecurityGuard securityGuard,
                             PermissionService permissionService,
                             IntentEngine intentEngine,
@@ -70,6 +73,7 @@ public class FinXScopeGateway {
                             SkillRegistry skillRegistry,
                             ObjectMapper objectMapper) {
         this.properties = properties;
+        this.modeService = modeService;
         this.securityGuard = securityGuard;
         this.permissionService = permissionService;
         this.intentEngine = intentEngine;
@@ -89,7 +93,8 @@ public class FinXScopeGateway {
      * @param agui    true to emit AG-UI protocol events, false for legacy SSE events
      */
     public SseEmitter stream(ChatRequest request, boolean agui) {
-        if (!properties.isEnabled()) {
+        if (modeService.isNormal()) {
+            // Normal mode: bypass FinXScope orchestration and run the original agent path.
             return agentService.stream(request);
         }
         if (agui && !properties.getGateway().isAguiEnabled()) {

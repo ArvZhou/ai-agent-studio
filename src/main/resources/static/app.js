@@ -18,6 +18,8 @@
         slash: { open: false, items: [], index: 0 },
         finxOverview: null,
         lastTraceId: null,
+        mode: 'finxscope',
+        modeBusy: false,
     };
 
     const icons = {
@@ -31,6 +33,7 @@
         state.emptyTemplate = $('#empty-state').cloneNode(true);
         updateSessionLabel();
         bindEvents();
+        loadMode();
         loadStatus();
         loadFinXScope();
         loadSkills();
@@ -122,6 +125,7 @@
 
         $('#reload-skills').addEventListener('click', reloadSkills);
         $('#new-chat').addEventListener('click', resetChat);
+        $('#mode-toggle').addEventListener('click', toggleMode);
         $('#sidebar-toggle').addEventListener('click', () => $('.app').classList.toggle('sidebar-open'));
         $('#finxscope-detail').addEventListener('click', openFinXScopeDetail);
         $('#finxscope-summary').addEventListener('click', openFinXScopeDetail);
@@ -888,10 +892,11 @@
                 summary.append(row);
             }
             const counters = (overview.metrics || {}).counters || {};
-            $('#finxscope-foot').textContent =
-                `请求 ${counters.finxscope_requests_total || 0}`
-                + ` · 拦截 ${counters.finxscope_rejected_total || 0}`
-                + ` · ${overview.enabled ? 'v' + overview.version : '已关闭'}`;
+            $('#finxscope-foot').textContent = overview.runtimeMode === 'normal'
+                ? '普通模式 · FinXScope 未启用'
+                : `请求 ${counters.finxscope_requests_total || 0}`
+                    + ` · 拦截 ${counters.finxscope_rejected_total || 0}`
+                    + ` · ${overview.enabled ? 'v' + overview.version : '已关闭'}`;
         } catch (error) {
             summary.innerHTML = `<div class="empty-hint">底座加载失败：${escapeHtml(error.message)}</div>`;
         }
@@ -915,10 +920,13 @@
                     <span>${escapeHtml(item.traceId || '')} · ${escapeHtml(item.intentName || item.intentId || '-')} · ${escapeHtml(item.status || '')}</span>
                     <span class="type">${escapeHtml(item.effectiveSkill || '-')}</span>
                 </div>`).join('') || '<div class="empty-hint">暂无审计记录</div>';
+            const modeText = overview.runtimeMode === 'normal'
+                ? '普通模式（FinXScope 未启用）'
+                : 'FinXScope 模式';
             const body = `
                 <div class="file-meta" style="margin-bottom:10px">
                     ${escapeHtml(overview.name)} ${escapeHtml(overview.version)}
-                    · ${overview.enabled ? '已启用' : '已关闭'}
+                    · ${modeText}
                     · trace ${escapeHtml(overview.traceId || '-')}
                 </div>
                 <h3>底座分层</h3>
@@ -933,7 +941,59 @@
         }
     }
 
-    /* ---------------- status / helpers ---------------- */
+    /* ---------------- status / mode / helpers ---------------- */
+
+    async function loadMode() {
+        try {
+            const data = await api('/api/finxscope/mode');
+            applyMode(data.mode);
+        } catch (error) {
+            applyMode(state.mode);
+        }
+    }
+
+    function applyMode(mode) {
+        const normalized = mode === 'normal' ? 'normal' : 'finxscope';
+        state.mode = normalized;
+        const enabled = normalized === 'finxscope';
+        $('.app').classList.toggle('mode-normal', !enabled);
+        const toggle = $('#mode-toggle');
+        toggle.classList.toggle('normal', !enabled);
+        toggle.setAttribute('aria-checked', String(enabled));
+        toggle.title = enabled
+            ? '当前：FinXScope 模式（点击切换到普通模式）'
+            : '当前：普通模式（点击切换到 FinXScope 模式）';
+        $('#mode-label').textContent = enabled ? 'FinXScope 模式' : '普通模式';
+    }
+
+    async function toggleMode() {
+        if (state.modeBusy) {
+            return;
+        }
+        if (state.streaming) {
+            toast('请等待当前回复结束后再切换模式');
+            return;
+        }
+        const toggle = $('#mode-toggle');
+        state.modeBusy = true;
+        toggle.disabled = true;
+        const target = state.mode === 'finxscope' ? 'normal' : 'finxscope';
+        try {
+            const data = await api('/api/finxscope/mode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode: target }),
+            });
+            applyMode(data.mode);
+            toast(data.mode === 'finxscope' ? '已切换到 FinXScope 模式' : '已切换到普通模式');
+            await Promise.all([loadFinXScope(), loadStatus(), loadSkills()]);
+        } catch (error) {
+            toast('模式切换失败：' + error.message, true);
+        } finally {
+            state.modeBusy = false;
+            toggle.disabled = false;
+        }
+    }
 
     async function loadStatus() {
         try {
