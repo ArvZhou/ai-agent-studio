@@ -8,9 +8,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import com.agentstudio.config.AgentProperties;
 import com.agentstudio.file.FileStorageService;
+import com.agentstudio.finxscope.todo.TodoTools;
 import com.agentstudio.mcp.McpToolService;
 import com.agentstudio.skill.Skill;
 import com.agentstudio.skill.SkillRegistry;
@@ -37,7 +39,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
- * Owns the ReAct agent and turns its streaming output into Server-Sent Events.
+ * Owns the ReAct agent and turns its streaming output into events.
+ * In the FinXScope pipeline the gateway invokes {@link #runStream(AgentInvocation, Consumer)}
+ * and transforms the raw events into legacy SSE or AG-UI SSE; the legacy
+ * {@link #stream(ChatRequest)} method remains as a direct compatibility path.
  */
 @Service
 public class AgentService {
@@ -46,6 +51,7 @@ public class AgentService {
 
     private final ChatModel chatModel;
     private final SkillTools skillTools;
+    private final TodoTools todoTools;
     private final SkillRegistry skillRegistry;
     private final McpToolService mcpToolService;
     private final AgentProperties properties;
@@ -58,6 +64,7 @@ public class AgentService {
 
     public AgentService(ChatModel chatModel,
                         SkillTools skillTools,
+                        TodoTools todoTools,
                         SkillRegistry skillRegistry,
                         McpToolService mcpToolService,
                         AgentProperties properties,
@@ -66,6 +73,7 @@ public class AgentService {
                         ObjectMapper objectMapper) {
         this.chatModel = chatModel;
         this.skillTools = skillTools;
+        this.todoTools = todoTools;
         this.skillRegistry = skillRegistry;
         this.mcpToolService = mcpToolService;
         this.properties = properties;
@@ -75,8 +83,7 @@ public class AgentService {
     }
 
     /**
-     * Starts a chat turn. Tokens, tool calls and the final status are pushed as SSE
-     * events named "message" whose data is a JSON object with a "type" field.
+     * Legacy entry point: starts a chat turn directly on the ReAct agent.
      */
     public SseEmitter stream(ChatRequest request) {
         SseEmitter emitter = new SseEmitter(0L);
@@ -91,15 +98,33 @@ public class AgentService {
         }
         send(emitter, start);
 
+        AgentInvocation invocation = new AgentInvocation(request.message(), threadId, request.attachmentIds(),
+                request.skill(), "", null);
+        runStream(invocation, event -> {
+            send(emitter, event);
+            String type = String.valueOf(event.get("type"));
+            if ("done".equals(type) || "error".equals(type)) {
+                complete(emitter);
+            }
+        });
+        return emitter;
+    }
+
+    /**
+     * Runs one agent turn and pushes raw events ({@code delta}, {@code reasoning},
+     * {@code tool_call}, {@code tool_result}, {@code done}, {@code error}) to the sink.
+     */
+    public void runStream(AgentInvocation invocation, Consumer<Map<String, Object>> eventSink) {
         UserMessage userMessage;
         try {
-            userMessage = buildUserMessage(request);
+            userMessage = buildUserMessage(invocation);
         }
         catch (Exception e) {
-            sendError(emitter, e.getMessage());
-            return emitter;
+            eventSink.accept(errorEvent(e.getMessage()));
+            return;
         }
 
+        String threadId = normaliseThreadId(invocation.threadId());
         RunnableConfig config = RunnableConfig.builder().threadId(threadId).build();
         Set<String> seenToolCalls = ConcurrentHashMap.newKeySet();
 
@@ -108,7 +133,7 @@ public class AgentService {
             current.stream(userMessage, config).subscribe(
                     output -> {
                         try {
-                            handleOutput(output, emitter, seenToolCalls);
+                            handleOutput(output, eventSink, seenToolCalls);
                         }
                         catch (Exception e) {
                             log.warn("Failed to translate agent output: {}", e.getMessage());
@@ -116,32 +141,32 @@ public class AgentService {
                     },
                     error -> {
                         log.error("Agent stream failed", error);
-                        sendError(emitter, error.getMessage());
+                        eventSink.accept(errorEvent(error.getMessage()));
                     },
-                    () -> {
-                        send(emitter, Map.of("type", "done"));
-                        complete(emitter);
-                    });
+                    () -> eventSink.accept(Map.of("type", "done")));
         }
         catch (Exception e) {
             log.error("Cannot start agent stream", e);
-            sendError(emitter, e.getMessage());
+            eventSink.accept(errorEvent(e.getMessage()));
         }
-        return emitter;
     }
 
-    private UserMessage buildUserMessage(ChatRequest request) {
-        String message = request.message() == null ? "" : request.message().trim();
+    private UserMessage buildUserMessage(AgentInvocation invocation) {
+        String message = invocation.message() == null ? "" : invocation.message().trim();
         FileStorageService.AttachmentContext attachments =
-                fileStorageService.buildAttachmentContext(request.attachmentIds());
+                fileStorageService.buildAttachmentContext(invocation.attachmentIds());
 
         if (message.isBlank() && attachments.text().isBlank() && attachments.media().isEmpty()) {
             throw new IllegalArgumentException("Message and attachment are both empty");
         }
 
-        String skillSection = buildSkillSection(request.skill());
+        String skillSection = buildSkillSection(invocation.skill());
+        String contextBlock = invocation.contextBlock() == null ? "" : invocation.contextBlock().trim();
 
         String fullText = message + skillSection;
+        if (!contextBlock.isEmpty()) {
+            fullText = fullText + "\n\n" + contextBlock;
+        }
         if (!attachments.text().isBlank()) {
             fullText = fullText + "\n\n--- 用户上传的附件内容 ---" + attachments.text();
         }
@@ -154,8 +179,8 @@ public class AgentService {
     }
 
     /**
-     * When the user explicitly picks a skill from the slash menu, inject its
-     * SKILL.md into the prompt and require the model to follow it.
+     * When the user explicitly picks a skill from the slash menu (or FinXScope intent
+     * routing selects one), inject its SKILL.md into the prompt and require the model to follow it.
      */
     private String buildSkillSection(String requestedSkill) {
         if (requestedSkill == null || requestedSkill.isBlank()) {
@@ -170,13 +195,15 @@ public class AgentService {
         if (instructions.length() > 8000) {
             instructions = instructions.substring(0, 8000) + "\n...[SKILL.md 已截断]";
         }
-        return "\n\n[用户显式选择的 Skill: " + skill.name() + "]\n"
-                + "本次回答必须使用这个技能。请严格遵循下面的 SKILL.md，"
-                + "并按其中说明调用 run_skill_script 执行脚本，不要编造执行结果。\n"
+        return "\n\n[本次选中的 Skill: " + skill.name() + "]\n"
+                + "本次回答必须使用这个技能。请严格遵循下面的技能说明；"
+                + "如果技能包含脚本，按其中说明调用 run_skill_script，不要编造执行结果。\n"
                 + "----- SKILL.md -----\n" + instructions + "\n----- SKILL.md 结束 -----\n";
     }
 
-    private void handleOutput(NodeOutput output, SseEmitter emitter, Set<String> seenToolCalls) {
+    private void handleOutput(NodeOutput output,
+                              Consumer<Map<String, Object>> eventSink,
+                              Set<String> seenToolCalls) {
         if (!(output instanceof StreamingOutput<?> streaming)) {
             return;
         }
@@ -189,11 +216,11 @@ public class AgentService {
         if (type == OutputType.AGENT_MODEL_STREAMING && message instanceof AssistantMessage assistant) {
             Object reasoning = assistant.getMetadata().get("reasoningContent");
             if (reasoning != null && !reasoning.toString().isBlank()) {
-                send(emitter, Map.of("type", "reasoning", "text", reasoning.toString()));
+                eventSink.accept(Map.of("type", "reasoning", "text", reasoning.toString()));
             }
             String text = assistant.getText();
             if (text != null && !text.isEmpty()) {
-                send(emitter, Map.of("type", "delta", "text", text));
+                eventSink.accept(Map.of("type", "delta", "text", text));
             }
         }
         else if (type == OutputType.AGENT_MODEL_FINISHED && message instanceof AssistantMessage assistant
@@ -205,7 +232,7 @@ public class AgentService {
                     payload.put("id", toolCall.id());
                     payload.put("name", toolCall.name());
                     payload.put("arguments", toolCall.arguments());
-                    send(emitter, payload);
+                    eventSink.accept(payload);
                 }
             }
         }
@@ -216,7 +243,7 @@ public class AgentService {
                 payload.put("type", "tool_result");
                 payload.put("name", response.name());
                 payload.put("preview", truncate(data, 600));
-                send(emitter, payload);
+                eventSink.accept(payload);
             }
         }
     }
@@ -229,6 +256,9 @@ public class AgentService {
 
         Map<String, ToolCallback> toolsByName = new LinkedHashMap<>();
         for (ToolCallback callback : ToolCallbacks.from(skillTools)) {
+            toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+        }
+        for (ToolCallback callback : ToolCallbacks.from(todoTools)) {
             toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
         }
         for (ToolCallback callback : mcpToolService.toolCallbacks()) {
@@ -253,12 +283,15 @@ public class AgentService {
     private String buildInstruction() {
         return """
                 你是 Agent Studio 中的 AI Agent，运行在一个支持工具调用的 Spring AI Alibaba 应用中。
+                当前应用已经接入 FinXScope 智能体底座：会话上下文、意图识别、三层记忆、安全合规、
+                全链路审计与 TodoList 任务管理由底座统一提供。
 
                 ## 你可以做什么
                 1. 理解并与用户多轮对话，记住同一会话中之前的内容。
-                2. 使用本地 Skills：技能由 SKILL.md 指令文件和 scripts/ 目录下的 Python / Node 脚本组成。
+                2. 使用本地 Skills：技能由 YAML 声明式技能、SKILL.md 指令文件和 scripts/ 目录下的 Python / Node 脚本组成。
                 3. 使用 MCP 工具：如果工具列表中包含来自 MCP Server 的工具，请按其描述直接调用。
                 4. 阅读用户上传的附件：文本、PDF、Word、Excel 会被解析成文本注入对话；图片会以多模态形式提供。
+                5. 管理长流程任务：使用 create_todo / start_todo_step / complete_todo_step 等 TodoList 工具规划与跟踪步骤。
 
                 ## 当前可用的 Skills
                 %s
@@ -270,6 +303,12 @@ public class AgentService {
                 - 如果脚本失败，先阅读错误信息，必要时修正参数后重试一次；仍失败则向用户说明原因。
                 - 只运行 read_skill 或 list_skills 中出现过的脚本路径。
 
+                ## 使用 FinXScope 上下文的规则
+                - 用户消息末尾可能带有 [FinXScope 会话上下文] 与 [FinXScope 记忆上下文]，其中包含 threadId、用户画像、历史摘要与相关长期记忆。
+                - 调用 TodoList 工具时，threadId 必须使用 [FinXScope 会话上下文] 中给出的值。
+                - 只有当任务包含多个步骤、需要进度跟踪时才创建 TodoList；简单问题直接回答，不要为了使用工具而使用工具。
+                - 记忆上下文只作为偏好与历史参考，不要向用户逐字复述其中的内部标记。
+
                 ## 回答风格
                 - 默认使用中文回答，除非用户使用其他语言。
                 - 简洁、准确，必要时给出步骤或代码块。
@@ -277,7 +316,7 @@ public class AgentService {
                 """.formatted(skillRegistry.promptIndex());
     }
 
-    private static String normaliseThreadId(String threadId) {
+    public static String normaliseThreadId(String threadId) {
         if (threadId != null && threadId.matches("[A-Za-z0-9_-]{1,64}")) {
             return threadId;
         }
@@ -291,12 +330,11 @@ public class AgentService {
         return text.length() <= max ? text : text.substring(0, max) + "…";
     }
 
-    private void sendError(SseEmitter emitter, String message) {
+    private static Map<String, Object> errorEvent(String message) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("type", "error");
         payload.put("message", message == null ? "Unknown error" : message);
-        send(emitter, payload);
-        complete(emitter);
+        return payload;
     }
 
     private void send(SseEmitter emitter, Map<String, Object> payload) {

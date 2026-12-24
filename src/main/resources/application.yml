@@ -50,6 +50,46 @@ ai:
     max-parse-chars: 200000
     max-inline-chars-per-file: 8000
     max-inline-chars-total: 30000
+  # FinXScope-style agent foundation (local, no database required)
+  finxscope:
+    enabled: ${FINXSCOPE_ENABLED:true}
+    data-dir: ${FINXSCOPE_DATA_DIR:./data/finxscope}
+    declarative-skills-file: ${FINXSCOPE_SKILLS_FILE:./finxscope/skills.yml}
+    metrics-enabled: true
+    intent:
+      enabled: true
+      auto-route-skill: true
+      tree-file: ${FINXSCOPE_INTENT_TREE:./finxscope/intent-tree.yml}
+    memory:
+      enabled: true
+      stm-max-turns: 12
+      stm-max-chars: 6000
+      ltm-top-k: 3
+      ltm-min-score: 0.05
+      async-write: true
+      persist: true
+      max-prompt-chars: 2600
+    security:
+      enabled: true
+      # NONE | FILTER | REJECT (User-Agent-Skill three-level permission)
+      mode: ${FINXSCOPE_PERMISSION_MODE:FILTER}
+      block-prompt-injection: true
+      block-threshold: 0.8
+      allowed-skills: []
+      denied-skills: []
+      user-denied-skills: {}
+      sensitive-words: []
+    audit:
+      enabled: true
+      persist: true
+      max-entries: 500
+    gateway:
+      agui-enabled: true
+      max-input-chars: 20000
+    todo:
+      enabled: true
+      persist: true
+      max-steps: 20
 
 logging:
   level:

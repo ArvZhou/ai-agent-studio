@@ -1,0 +1,38 @@
+# FinXScope declarative YAML skills (layer 1 of the skill system)
+# Loaded at startup and hot-reloaded via POST /api/skills/reload or /api/finxscope/skills/reload
+skills:
+  - name: financial-compliance
+    description: "金融合规风险提示（YAML 声明式技能）：在投顾、产品推荐、收益预测类回答末尾追加标准风险提示。"
+    version: 1.0.0
+    tools: []
+    content: |
+      # 金融合规风险提示
+
+      当用户问题涉及投资建议、产品推荐、收益预测、个股/基金分析时：
+
+      1. 回答末尾必须追加一行风险提示：
+         `风险提示：以上内容仅作信息参考，不构成投资建议；市场有风险，投资需谨慎。`
+      2. 不得承诺保本或确定收益，不得编造行情、财报数据。
+      3. 如数据来自用户上传文件或工具返回结果，请明确说明来源。
+
+  - name: market-brief
+    description: "投研快报模板（YAML 声明式技能）：按固定结构组织行情、公司与风险提示。"
+    version: 1.0.0
+    tools: [get_time]
+    content: |
+      # 投研快报模板
+
+      当用户要求生成行情简报、个股点评或投研纪要时，按以下结构输出：
+
+      ## 结论
+      用 1-2 句话给出核心判断（不下单、不承诺收益）。
+
+      ## 关键数据
+      - 标的 / 代码
+      - 时间区间
+      - 价格或指标变化（必须来自工具或附件，否则说明缺失）
+
+      ## 风险与不确定性
+      - 列出 2-3 条主要风险
+
+      如工具列表中包含 `get_time`，可先查询当前时间作为快报时间戳。

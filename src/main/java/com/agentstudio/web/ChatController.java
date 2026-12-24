@@ -1,7 +1,7 @@
 package com.agentstudio.web;
 
-import com.agentstudio.agent.AgentService;
 import com.agentstudio.agent.ChatRequest;
+import com.agentstudio.finxscope.gateway.FinXScopeGateway;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -13,14 +13,14 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @RequestMapping("/api")
 public class ChatController {
 
-    private final AgentService agentService;
+    private final FinXScopeGateway gateway;
 
-    public ChatController(AgentService agentService) {
-        this.agentService = agentService;
+    public ChatController(FinXScopeGateway gateway) {
+        this.gateway = gateway;
     }
 
     @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter stream(@RequestBody ChatRequest request) {
-        return agentService.stream(request);
+        return gateway.stream(request, false);
     }
 }

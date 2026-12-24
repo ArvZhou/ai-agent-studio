@@ -6,6 +6,7 @@
 
     const state = {
         threadId: loadThreadId(),
+        userId: loadUserId(),
         pending: [],
         files: [],
         skills: [],
@@ -15,6 +16,8 @@
         emptyTemplate: null,
         explicitSkill: null,
         slash: { open: false, items: [], index: 0 },
+        finxOverview: null,
+        lastTraceId: null,
     };
 
     const icons = {
@@ -29,6 +32,7 @@
         updateSessionLabel();
         bindEvents();
         loadStatus();
+        loadFinXScope();
         loadSkills();
         loadMcpTools();
         loadFiles();
@@ -119,6 +123,8 @@
         $('#reload-skills').addEventListener('click', reloadSkills);
         $('#new-chat').addEventListener('click', resetChat);
         $('#sidebar-toggle').addEventListener('click', () => $('.app').classList.toggle('sidebar-open'));
+        $('#finxscope-detail').addEventListener('click', openFinXScopeDetail);
+        $('#finxscope-summary').addEventListener('click', openFinXScopeDetail);
 
         $('#modal').addEventListener('click', event => {
             if (event.target.dataset.close) {
@@ -173,7 +179,11 @@
         try {
             const response = await fetch('/api/chat/stream', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-User-Id': state.userId,
+                    'X-Session-Id': state.threadId,
+                },
                 body: JSON.stringify({
                     message: text,
                     threadId: state.threadId,
@@ -257,6 +267,7 @@
                     saveThreadId(state.threadId);
                     updateSessionLabel();
                 }
+                applyStartMeta(ctx, event);
                 break;
             case 'delta':
                 appendDelta(ctx, event.text || '');
@@ -279,6 +290,37 @@
             default:
                 break;
         }
+    }
+
+    function applyStartMeta(ctx, event) {
+        const parts = [];
+        if (event.intent) {
+            const name = event.intent.name || event.intent.id || 'intent';
+            const confidence = typeof event.intent.confidence === 'number'
+                ? ` ${Math.round(event.intent.confidence * 100)}%`
+                : '';
+            parts.push(`意图 ${name}${confidence}`);
+        }
+        if (event.skill) {
+            parts.push(`技能 ${event.skill}`);
+        }
+        if (event.traceId) {
+            state.lastTraceId = event.traceId;
+            parts.push(`trace ${String(event.traceId).slice(-8)}`);
+        }
+        if (event.securityWarning && event.securityWarning.length) {
+            parts.push('安全提示');
+        }
+        if (event.warnings && event.warnings.length) {
+            parts.push('权限过滤');
+        }
+        if (!parts.length) {
+            return;
+        }
+        const meta = document.createElement('div');
+        meta.className = 'finx-meta';
+        meta.textContent = parts.join(' · ');
+        ctx.bubble.insertBefore(meta, ctx.content);
     }
 
     function createAssistantMessage() {
@@ -828,6 +870,69 @@
         }
     }
 
+    /* ---------------- FinXScope foundation ---------------- */
+
+    async function loadFinXScope() {
+        const summary = $('#finxscope-summary');
+        try {
+            const overview = await api('/api/finxscope/overview');
+            state.finxOverview = overview;
+            summary.innerHTML = '';
+            for (const layer of overview.layers || []) {
+                const row = document.createElement('div');
+                row.className = 'finx-layer';
+                row.innerHTML = `
+                    <span class="finx-dot ${layer.enabled ? 'on' : 'off'}"></span>
+                    <span class="finx-layer-name">${escapeHtml(layer.name)}</span>
+                    <span class="finx-layer-status">${layer.enabled ? 'READY' : 'OFF'}</span>`;
+                summary.append(row);
+            }
+            const counters = (overview.metrics || {}).counters || {};
+            $('#finxscope-foot').textContent =
+                `请求 ${counters.finxscope_requests_total || 0}`
+                + ` · 拦截 ${counters.finxscope_rejected_total || 0}`
+                + ` · ${overview.enabled ? 'v' + overview.version : '已关闭'}`;
+        } catch (error) {
+            summary.innerHTML = `<div class="empty-hint">底座加载失败：${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    async function openFinXScopeDetail() {
+        try {
+            const [overview, audit, metrics] = await Promise.all([
+                api('/api/finxscope/overview'),
+                api('/api/finxscope/audit?limit=8'),
+                api('/api/finxscope/metrics'),
+            ]);
+            const layers = (overview.layers || []).map(layer => `
+                <div class="finx-detail-layer">
+                    <div><strong>${escapeHtml(layer.name)}</strong>
+                        <span class="finx-tag">${escapeHtml(layer.status)}</span></div>
+                    <pre>${escapeHtml(JSON.stringify(layer.stats || {}, null, 2))}</pre>
+                </div>`).join('');
+            const audits = (audit || []).map(item => `
+                <div class="script-row">
+                    <span>${escapeHtml(item.traceId || '')} · ${escapeHtml(item.intentName || item.intentId || '-')} · ${escapeHtml(item.status || '')}</span>
+                    <span class="type">${escapeHtml(item.effectiveSkill || '-')}</span>
+                </div>`).join('') || '<div class="empty-hint">暂无审计记录</div>';
+            const body = `
+                <div class="file-meta" style="margin-bottom:10px">
+                    ${escapeHtml(overview.name)} ${escapeHtml(overview.version)}
+                    · ${overview.enabled ? '已启用' : '已关闭'}
+                    · trace ${escapeHtml(overview.traceId || '-')}
+                </div>
+                <h3>底座分层</h3>
+                <div class="finx-detail-grid">${layers}</div>
+                <h3>最近审计</h3>
+                ${audits}
+                <h3>指标</h3>
+                <pre>${escapeHtml(JSON.stringify(metrics, null, 2))}</pre>`;
+            openModal('FinXScope 底座', body);
+        } catch (error) {
+            toast('无法读取 FinXScope 底座：' + error.message, true);
+        }
+    }
+
     /* ---------------- status / helpers ---------------- */
 
     async function loadStatus() {
@@ -841,7 +946,11 @@
     }
 
     async function api(url, options = {}) {
-        const response = await fetch(url, options);
+        const headers = new Headers(options.headers || {});
+        if (!headers.has('X-User-Id')) {
+            headers.set('X-User-Id', state.userId);
+        }
+        const response = await fetch(url, { ...options, headers });
         if (!response.ok) {
             let message = response.statusText || ('HTTP ' + response.status);
             try {
@@ -973,6 +1082,18 @@
 
     function saveThreadId(threadId) {
         localStorage.setItem('agentStudio.threadId', threadId);
+    }
+
+    function loadUserId() {
+        const stored = localStorage.getItem('agentStudio.userId');
+        if (stored && /^[A-Za-z0-9_-]{1,64}$/.test(stored)) {
+            return stored;
+        }
+        const random = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2))
+            .replace(/-/g, '');
+        const created = 'user-' + random.slice(0, 12);
+        localStorage.setItem('agentStudio.userId', created);
+        return created;
     }
 
     function updateSessionLabel() {

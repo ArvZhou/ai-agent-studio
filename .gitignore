@@ -6,6 +6,7 @@ target/
 .env
 data/uploads/*
 !data/uploads/.gitkeep
+data/finxscope/
 mcp-servers/*/node_modules/
 logs/
 *.log

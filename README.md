@@ -1,17 +1,57 @@
 # Agent Studio
 
-基于 **Spring AI Alibaba 1.1.2.2** 的本地 AI Agent 应用：`ReactAgent` + 前端聊天页 + 本地 Skills（Python / Node 脚本）+ MCP 客户端 + 文件解析（含图片多模态理解）。
+基于 **Spring AI Alibaba 1.1.2.2** 的本地 AI Agent 应用：`ReactAgent` + **FinXScope 风格智能体底座** + 前端聊天页 + 本地 Skills（Python / Node 脚本）+ MCP 客户端 + 文件解析（含图片多模态理解）。
 
 整个应用是一个 Spring Boot 单体，启动后访问 `http://localhost:8080` 即可使用，不需要数据库。
 
 ## 功能
 
+- **FinXScope 底座**：按 FinXScope 的六层 / 核心能力思路实现的本地运行底座，包含接入网关、意图引擎（NER / 查询改写 / 意图树 / 技能映射）、统一执行引擎、三层记忆（STM / LTM / UserProfile）、安全合规（Prompt 注入 / 权限 / 审计）、可观测性（结构化日志 / 指标）、TodoList 任务管理、YAML 声明式技能与 AG-UI 事件流。默认零外部依赖，详见 [docs/FINXSCOPE.md](docs/FINXSCOPE.md)。
 - **Agent**：Spring AI Alibaba `ReactAgent`，支持多轮记忆、工具调用、流式输出（SSE）。
 - **模型**：任意 OpenAI 兼容接口（OpenAI、DeepSeek、vLLM、DashScope 兼容模式等），通过环境变量切换。
-- **Skills**：技能目录放在项目根目录 `./skills`（不打进 jar），`SKILL.md` 描述流程，`scripts/` 下放 Python / Node 脚本；支持页面热加载，Agent 可读取技能并执行脚本。
+- **Skills**：三层技能体系 —— `./skills/<name>/SKILL.md` + Python / Node 脚本、`./finxscope/skills.yml` 声明式 YAML 技能、Java `@Tool` Bean（计算 / 文本统计 / TodoList / MCP）；支持页面热加载。
 - **MCP**：作为 MCP 客户端连接外部 MCP Server（stdio / SSE / streamable-http），把服务端工具注入 Agent；项目内附带一个可直接运行的 Node MCP Demo Server。
 - **文件**：上传后立即解析并持久化，聊天时可把附件加入上下文；图片以多模态方式发送给支持视觉的模型。
-- **Web UI**：单页聊天界面，含 Skills / MCP / 文件侧栏、流式打字效果、工具调用卡片、文件预览与拖拽上传。
+- **Web UI**：单页聊天界面，含 FinXScope 底座状态 / Skills / MCP / 文件侧栏、流式打字效果、工具调用卡片、文件预览与拖拽上传。
+
+## FinXScope 底座
+
+当前项目中的 FinXScope 是**本地可运行的架构参考实现**（不是阿里云商业版 FinXScope），与现有 Spring AI Alibaba 聊天链路打通：
+
+| 层 / 能力 | 本地实现 |
+| --- | --- |
+| 接入网关 | `FinXScopeFilter` 注入 `X-Trace-Id` / `X-User-Id` 到 MDC；`/api/chat/stream`（兼容旧事件）与 `/api/finxscope/chat/stream`（AG-UI 事件） |
+| 意图引擎 | 金融实体识别 → 上下文指代消解 / 别名展开 / 术语标准化 → 意图树分类 → 技能映射；支持热更新、版本与回滚 |
+| 统一执行引擎 | `FinXScopeGateway` 统一执行 安全 → 意图 → 技能权限 → 记忆装配 → Agent 执行 → 记忆写入 → 审计 / 指标；`WorkflowEngine` 支持 8 种编排策略 |
+| 三层记忆 | STM 会话滑窗 + 规则压缩摘要；LTM 跨会话召回（bigram / token + 时间衰减）；UserProfile 结构化画像 |
+| 三层技能 | YAML 声明式技能（`finxscope/skills.yml`）+ `SKILL.md`/脚本 + Java `@Tool` Bean |
+| 安全合规 | Prompt 注入 / 敏感词输入拦截、User-Agent-Skill 三级权限（`NONE` / `FILTER` / `REJECT`）、全链路审计 `audit.jsonl` |
+| 可观测性 | `finxscope.biz` 结构化 JSON 日志、内存事件与指标注册表（可桥接 Prometheus） |
+| TodoList | 两级步骤（step / subStep）、单 `IN_PROGRESS` 约束、完成后自动激活下一步、7 个 Agent 工具（`create_todo`、`start_todo_step`、`complete_todo_step` 等） |
+
+运行数据写入 `./data/finxscope/`（已忽略）：`audit.jsonl`、`biz.jsonl`、`ltm.json`、`profiles.json`、`todos.json`。
+
+意图树与声明式技能可以直接改文件并热加载：
+
+- `finxscope/intent-tree.yml` — 意图树（关键词、技能映射、优先级、子节点）
+- `finxscope/skills.yml` — YAML 声明式技能（示例包含 `financial-compliance`、`market-brief`）
+
+快速验证：
+
+```bash
+# 意图分析
+curl -s -X POST http://localhost:8080/api/finxscope/intent/analyze \
+  -H 'Content-Type: application/json' -d '{"text":"茅台最近咋样"}'
+
+# 底座总览（各层状态、指标）
+curl -s http://localhost:8080/api/finxscope/overview | head -c 800
+
+# AG-UI 协议流式聊天
+curl -N -X POST http://localhost:8080/api/finxscope/chat/stream \
+  -H 'Content-Type: application/json' -d '{"message":"统计这段文字的字数：你好，FinXScope","threadId":"demo-1"}'
+```
+
+更多配置、API、扩展点与升级路径见 [docs/FINXSCOPE.md](docs/FINXSCOPE.md)。
 
 ## 技术栈与版本
 
@@ -158,6 +198,12 @@ cd ../..
 | `ai.skills.timeout-seconds` | - | `60` | 脚本默认超时 |
 | `ai.files.dir` | `FILES_DIR` | `./data/uploads` | 上传目录 |
 | `spring.ai.mcp.client.enabled` | `MCP_ENABLED` | `false` | MCP 客户端开关 |
+| `ai.finxscope.enabled` | `FINXSCOPE_ENABLED` | `true` | FinXScope 底座总开关（关闭后回退原聊天链路） |
+| `ai.finxscope.data-dir` | `FINXSCOPE_DATA_DIR` | `./data/finxscope` | 审计 / 记忆 / Todo 数据目录 |
+| `ai.finxscope.intent.tree-file` | `FINXSCOPE_INTENT_TREE` | `./finxscope/intent-tree.yml` | 意图树文件 |
+| `ai.finxscope.security.mode` | `FINXSCOPE_PERMISSION_MODE` | `FILTER` | 技能权限模式：`NONE` / `FILTER` / `REJECT` |
+
+FinXScope 其余配置（记忆窗口、LTM 召回、安全阈值、审计、TodoList 等）见 `application.yml` 与 [docs/FINXSCOPE.md](docs/FINXSCOPE.md)。
 
 上传大小限制：单文件 25MB，单请求 60MB（`spring.servlet.multipart`）。
 
@@ -168,8 +214,21 @@ ai-agent-studio/
 ├── pom.xml
 ├── src/main/java/com/agentstudio/
 │   ├── AiAgentApplication.java
-│   ├── agent/              # ReactAgent 封装 + SSE 流式聊天
+│   ├── agent/              # ReactAgent 封装 + SSE 流式事件
 │   ├── config/             # 配置属性、MemorySaver
+│   ├── finxscope/          # ★ FinXScope 底座
+│   │   ├── audit/          # 全链路审计
+│   │   ├── config/         # 底座配置属性 / 线程池
+│   │   ├── core/           # TraceContext / MDC
+│   │   ├── gateway/        # 统一网关、AG-UI 事件转换
+│   │   ├── intent/         # NER、查询改写、意图树、分类与技能映射
+│   │   ├── memory/         # STM / LTM / UserProfile / MemoryManager
+│   │   ├── observability/  # BizLogger / MetricsRegistry
+│   │   ├── security/       # 输入安全、User-Agent-Skill 权限
+│   │   ├── skill/          # YAML 声明式技能
+│   │   ├── todo/           # TodoList 服务与 7 个 Agent 工具
+│   │   ├── web/            # FinXScopeFilter / 管理 API
+│   │   └── workflow/       # 8 种编排策略的共享工作流引擎
 │   ├── file/               # 文件存储、解析器（text/pdf/docx/xlsx/image）
 │   ├── mcp/                # MCP 工具聚合
 │   ├── skill/              # Skill 加载、热重载、脚本执行、Agent 工具
@@ -177,13 +236,19 @@ ai-agent-studio/
 ├── src/main/resources/
 │   ├── application.yml
 │   ├── application-mcp-demo.yml
+│   ├── finxscope/          # 默认意图树（classpath fallback）
 │   └── static/             # 前端页面（index.html / styles.css / app.js）
+├── finxscope/              # ★ FinXScope 可编辑配置
+│   ├── intent-tree.yml     # 意图树
+│   └── skills.yml          # YAML 声明式技能
+├── docs/FINXSCOPE.md       # ★ FinXScope 底座说明
 ├── skills/                 # ★ 本地技能（不在 resources 下）
 │   ├── calculator/
 │   ├── text-stats/
 │   └── _template/
 ├── mcp-servers/demo/       # ★ Node MCP Server 示例
-└── data/uploads/           # 上传文件与解析结果（运行时生成）
+├── data/uploads/           # 上传文件与解析结果（运行时生成）
+└── data/finxscope/         # 审计 / 记忆 / Todo 数据（运行时生成）
 ```
 
 ## Skills
@@ -226,6 +291,8 @@ version: 1.0.0
 > 注意：skill 脚本是任意本地代码，等同于你亲手运行的脚本。只加载信任的 skill。
 
 新增技能最快的方式：复制 `skills/_template`，改名后修改 `SKILL.md`。
+
+FinXScope 还提供第三层技能定义：`finxscope/skills.yml` 中的声明式技能（名称、描述、关联工具、说明内容），启动时自动注册到技能列表，页面刷新或 `POST /api/skills/reload` 即可热加载；同样支持 `/` 选择器与 Agent 自动调用。
 
 ## MCP
 
@@ -325,25 +392,43 @@ await server.connect(new StdioServerTransport());
 | GET | `/api/files` | 文件列表 |
 | GET | `/api/files/{id}` | 文件元数据 + 解析文本 |
 | GET | `/api/files/{id}/raw` | 原始文件（图片预览用） |
+| POST | `/api/finxscope/chat/stream` | AG-UI 协议 SSE 聊天（`RUN_STARTED` / `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `RUN_FINISHED` / `RUN_ERROR`） |
+| GET | `/api/finxscope/overview` | FinXScope 各层状态、计数与指标 |
+| POST | `/api/finxscope/intent/analyze` | 意图分析（实体 / 改写 / 意图 / 技能映射） |
+| GET / PUT | `/api/finxscope/intent/tree` | 读取 / 更新意图树（版本递增并落盘） |
+| GET | `/api/finxscope/intent/versions` | 意图树历史版本 |
+| POST | `/api/finxscope/intent/reload` | 从文件重新加载意图树 |
+| POST | `/api/finxscope/intent/rollback/{version}` | 回滚到指定版本（生成新版本） |
+| GET | `/api/finxscope/memory/{threadId}` | 会话 STM 快照、用户画像、LTM 条目（可带 `q` 测试召回） |
+| POST | `/api/finxscope/memory/{threadId}/clear` | 清空会话 STM |
+| GET | `/api/finxscope/audit` | 最近审计记录（`limit` 默认 50） |
+| GET | `/api/finxscope/metrics` | 指标快照（计数器 + 耗时统计） |
+| GET | `/api/finxscope/events` | 最近结构化业务事件 |
+| GET / POST / DELETE | `/api/finxscope/todos`、`/api/finxscope/todos/{threadId}` | 查询 / 创建 / 删除 TodoList |
+| POST | `/api/finxscope/security/check` | 输入安全检查（Prompt 注入 / 敏感词） |
+| POST | `/api/finxscope/skills/reload` | 重新加载 YAML 声明式技能 + 目录技能 |
+| GET | `/api/finxscope/workflows/strategies` | 工作流引擎支持的 8 种编排策略 |
 
-SSE 事件（事件名 `message`，data 为 JSON）：
+SSE 事件（事件名 `message`，data 为 JSON；旧接口事件结构保持兼容，额外带 `traceId`、`runId`、`intent`、`skill` 等字段）：
 
 ```json
-{"type":"start","threadId":"web-..."}
+{"type":"start","threadId":"web-...","traceId":"fx-...","intent":{"id":"finance_research","name":"金融投研","confidence":0.8}}
 {"type":"delta","text":"片段"}
 {"type":"reasoning","text":"思考片段"}
 {"type":"tool_call","id":"call_1","name":"run_skill_script","arguments":"{...}"}
 {"type":"tool_result","name":"run_skill_script","preview":"exitCode: 0 ..."}
-{"type":"done"}
+{"type":"done","traceId":"fx-...","durationMs":1234}
 {"type":"error","message":"..."}
 ```
 
 ## 运行原理
 
-1. `AgentService` 用 `ReactAgent.builder()` 组装 Agent：`ChatModel`（OpenAI starter）+ 技能工具（`@Tool` 方法）+ MCP 工具（`ToolCallbackProvider`）+ `MemorySaver` + 模型调用次数上限 Hook。
-2. 每次请求构建 `UserMessage`：文本 + 解析后的附件文本 + 图片 `Media`，以 `threadId` 作为 `RunnableConfig` 的会话 ID，因此同一 `threadId` 会持续记住上下文。
-3. 通过 `agent.stream(...)` 订阅 `StreamingOutput`，把模型增量、工具调用、工具结果转成 SSE 推给浏览器。
-4. 技能目录变化后，下一次对话检测到版本变化会重建 Agent（工具列表和系统指令可能已变），但复用同一个 `MemorySaver`，历史不丢。
+1. 请求先进入 FinXScope 网关（`FinXScopeFilter` 注入 traceId / userId / sessionId）；`FinXScopeGateway` 依次执行输入安全、意图分析、技能权限与路由、三层记忆装配，再调用 `AgentService.runStream(...)`，结束后异步写记忆、关闭审计并采集指标。
+2. `AgentService` 用 `ReactAgent.builder()` 组装 Agent：`ChatModel`（OpenAI starter）+ 技能工具（`@Tool` 方法）+ TodoList 工具 + MCP 工具（`ToolCallbackProvider`）+ `MemorySaver` + 模型调用次数上限 Hook。
+3. 每次请求构建 `UserMessage`：文本 + 选中的技能说明 + `[FinXScope 会话上下文]` / `[FinXScope 记忆上下文]` + 解析后的附件文本 + 图片 `Media`，以 `threadId` 作为 `RunnableConfig` 的会话 ID，因此同一 `threadId` 会持续记住上下文。
+4. 通过 `agent.stream(...)` 订阅 `StreamingOutput`，把模型增量、工具调用、工具结果转成事件；网关负责转成旧版 SSE 事件或 AG-UI 协议事件推给浏览器。
+5. 技能目录或 YAML 技能变化后，下一次对话检测到版本变化会重建 Agent（工具列表和系统指令可能已变），但复用同一个 `MemorySaver`，历史不丢。
+6. 设置 `ai.finxscope.enabled=false` 可关闭底座，`/api/chat/stream` 会回退到原始 `AgentService.stream`。
 
 ## 常见问题
 
@@ -357,8 +442,10 @@ SSE 事件（事件名 `message`，data 为 JSON）：
 
 **扫描版 PDF 没有内容**：当前只做文本层提取，未集成 OCR。可以先在上传前用 OCR 工具转换成文本。
 
-**修改了 SKILL.md 但没生效**：点 Skills 面板右上角刷新，或 `curl -X POST http://localhost:8080/api/skills/reload`。
+**修改了 SKILL.md 但没生效**：点 Skills 面板右上角刷新，或 `curl -X POST http://localhost:8080/api/skills/reload`。YAML 声明式技能修改后也可用 `POST /api/finxscope/skills/reload` 重新加载。
+
+**FinXScope 相关**：`/api/finxscope/overview` 可查看各层状态；`/api/finxscope/audit?limit=20` 查看请求审计；`/api/finxscope/memory/{threadId}` 查看三层记忆；若要把所有历史请求从头开始，可清空 `data/finxscope/` 和 `data/uploads/`（或设置 `FINXSCOPE_DATA_DIR` 指向新目录）。默认 `FILTER` 权限模式下，`ai.finxscope.security.denied-skills` / `allowed-skills` 可限制技能；设为 `REJECT` 时显式指定无权技能会直接拒绝。
 
 ## 安全说明
 
-这是一个本地开发/演示项目，默认没有鉴权。部署到公网前至少需要：加认证与权限、限制可访问的技能目录与文件目录、对脚本执行做容器化/沙箱隔离、限制上传类型与大小，并为 MCP Server 配置可信白名单。上传文件的内容属于不可信输入，可能包含提示注入，生产环境应做额外的内容隔离与审查。
+这是一个本地开发/演示项目，默认没有鉴权。部署到公网前至少需要：加认证与权限、限制可访问的技能目录与文件目录、对脚本执行做容器化/沙箱隔离、限制上传类型与大小，并为 MCP Server 配置可信白名单。上传文件的内容属于不可信输入，可能包含提示注入，生产环境应做额外的内容隔离与审查。FinXScope 底座提供了本地输入拦截、技能权限、审计与 traceId 透传作为起点，但不等同于生产级合规/风控系统，真实金融场景仍需接入企业统一认证、敏感信息脱敏、沙箱与持久化存储。

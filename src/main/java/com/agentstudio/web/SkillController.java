@@ -3,6 +3,7 @@ package com.agentstudio.web;
 import java.util.List;
 import java.util.Map;
 
+import com.agentstudio.finxscope.skill.DeclarativeSkillRegistry;
 import com.agentstudio.skill.ScriptRunner;
 import com.agentstudio.skill.Skill;
 import com.agentstudio.skill.SkillRegistry;
@@ -20,10 +21,14 @@ public class SkillController {
 
     private final SkillRegistry registry;
     private final ScriptRunner scriptRunner;
+    private final DeclarativeSkillRegistry declarativeSkillRegistry;
 
-    public SkillController(SkillRegistry registry, ScriptRunner scriptRunner) {
+    public SkillController(SkillRegistry registry,
+                           ScriptRunner scriptRunner,
+                           DeclarativeSkillRegistry declarativeSkillRegistry) {
         this.registry = registry;
         this.scriptRunner = scriptRunner;
+        this.declarativeSkillRegistry = declarativeSkillRegistry;
     }
 
     @GetMapping
@@ -48,7 +53,9 @@ public class SkillController {
 
     @PostMapping("/reload")
     public Map<String, Object> reload() {
-        int count = registry.reload();
+        declarativeSkillRegistry.reload();
+        registry.reload();
+        int count = registry.list().size();
         return Map.of("count", count, "version", registry.version());
     }
 

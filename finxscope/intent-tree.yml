@@ -1,0 +1,47 @@
+# FinXScope intent tree (hot editable; Swagger/REST: /api/finxscope/intent/tree)
+# Each node: id, name, description, keywords, skills (mapped local skills), priority, enabled, children
+version: 1
+roots:
+  - id: general_chat
+    name: 通用对话
+    description: 日常问答与通用任务
+    keywords: []
+    skills: []
+    priority: 0
+    enabled: true
+    children:
+      - id: text_analysis
+        name: 文本统计
+        description: 统计文本的字符数、词数、行数等
+        keywords: [统计, 字数, 字符数, 词数, 行数, 多少字, 词频, 文本长度]
+        skills: [text-stats]
+        priority: 10
+        enabled: true
+      - id: math_calculate
+        name: 数学计算
+        description: 数学表达式计算与验证
+        keywords: [计算, 算一下, 表达式, 等于, 求和, 平方, 开方, sqrt, 百分比, 算式]
+        skills: [calculator]
+        priority: 10
+        enabled: true
+      - id: finance_research
+        name: 金融投研
+        description: 行情、个股、基金、财报、估值等金融分析
+        keywords: [股价, 行情, 涨幅, 跌幅, 年涨, 月涨, 走势, 收盘, 开盘, 市盈率, 估值, 财报, 研报, 股票, 个股, 指数, 基金, 理财, 债券, 利率, 汇率, 茅台, 宁德时代, 比亚迪, 招商银行, 沪深300]
+        skills: []
+        priority: 15
+        enabled: true
+      - id: file_analysis
+        name: 文档分析
+        description: 基于上传附件的阅读、总结与抽取
+        keywords: [附件, 上传, 文档, pdf, word, excel, 表格, 总结这份, 解析文件]
+        skills: []
+        priority: 12
+        enabled: true
+      - id: long_task
+        name: 长流程任务
+        description: 跨多步骤、需要进度追踪的任务
+        keywords: [步骤, 计划, 审批, 流程, 任务清单, todo, 分步, 先查询, 再校验, 进度]
+        skills: []
+        priority: 8
+        enabled: true

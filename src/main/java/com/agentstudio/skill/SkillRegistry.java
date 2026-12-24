@@ -35,7 +35,8 @@ public class SkillRegistry {
     private final SkillProperties properties;
     private final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
 
-    private volatile Map<String, Skill> skills = Map.of();
+    private volatile Map<String, Skill> directorySkills = Map.of();
+    private volatile Map<String, Skill> declarativeSkills = Map.of();
     private volatile int version;
 
     public SkillRegistry(SkillProperties properties) {
@@ -55,7 +56,7 @@ public class SkillRegistry {
         Map<String, Skill> loaded = new LinkedHashMap<>();
         if (!Files.isDirectory(root)) {
             log.warn("Skills directory does not exist: {}", root);
-            this.skills = Map.of();
+            this.directorySkills = Map.of();
             this.version++;
             return 0;
         }
@@ -85,10 +86,32 @@ public class SkillRegistry {
             log.error("Failed to scan skills directory {}", root, e);
         }
 
-        this.skills = Collections.unmodifiableMap(new LinkedHashMap<>(loaded));
+        this.directorySkills = Collections.unmodifiableMap(new LinkedHashMap<>(loaded));
         this.version++;
         log.info("Loaded {} skill(s) from {} (version {})", loaded.size(), root, this.version);
         return loaded.size();
+    }
+
+    /**
+     * Replaces the declarative YAML skill layer (FinXScope layer 1).
+     * Directory skills (SKILL.md, layer 2) take precedence when names collide.
+     */
+    public synchronized void setDeclarativeSkills(Map<String, Skill> skills) {
+        this.declarativeSkills = Collections.unmodifiableMap(new LinkedHashMap<>(
+                skills == null ? Map.of() : skills));
+        this.version++;
+        log.info("Registered {} declarative YAML skill(s) (skill version {})",
+                this.declarativeSkills.size(), this.version);
+    }
+
+    private Map<String, Skill> allSkills() {
+        if (declarativeSkills.isEmpty()) {
+            return directorySkills;
+        }
+        Map<String, Skill> merged = new LinkedHashMap<>(declarativeSkills);
+        // Directory skills (layer 2) override declarative skills with the same name.
+        merged.putAll(directorySkills);
+        return merged;
     }
 
     private Skill loadSkill(Path dir) throws IOException {
@@ -201,16 +224,17 @@ public class SkillRegistry {
     }
 
     public List<Skill> list() {
-        return List.copyOf(skills.values());
+        return List.copyOf(allSkills().values());
     }
 
     public Optional<Skill> find(String name) {
-        return Optional.ofNullable(skills.get(name));
+        return Optional.ofNullable(allSkills().get(name));
     }
 
     public Skill require(String name) {
-        return find(name).orElseThrow(() -> new IllegalArgumentException(
-                "Skill not found: " + name + ". Available: " + String.join(", ", skills.keySet())));
+        Map<String, Skill> current = allSkills();
+        return Optional.ofNullable(current.get(name)).orElseThrow(() -> new IllegalArgumentException(
+                "Skill not found: " + name + ". Available: " + String.join(", ", current.keySet())));
     }
 
     public int version() {
@@ -221,11 +245,12 @@ public class SkillRegistry {
      * Index injected into the agent instruction so that the model knows which skills exist.
      */
     public String promptIndex() {
-        if (skills.isEmpty()) {
+        Map<String, Skill> current = allSkills();
+        if (current.isEmpty()) {
             return "(目前没有可用的本地 skills)";
         }
         StringBuilder sb = new StringBuilder();
-        for (Skill skill : skills.values()) {
+        for (Skill skill : current.values()) {
             sb.append("- **").append(skill.name()).append("**");
             if (!skill.description().isBlank()) {
                 sb.append(": ").append(skill.description());
