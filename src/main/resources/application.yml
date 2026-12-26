@@ -91,6 +91,10 @@ ai:
       enabled: true
       persist: true
       max-steps: 20
+    # XML-defined multi-agent graph (finxscope/agents.xml)
+    multi-agent:
+      enabled: true
+      file: ${FINXSCOPE_AGENTS_FILE:./finxscope/agents.xml}
 
 logging:
   level:

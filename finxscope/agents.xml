@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  XML-defined multi-agent graph (edit and POST /api/finxscope/agents/graph/reload to apply).
+
+  <agents> 每个 <agent> 描述一个角色：system-prompt、可选 tools、max-model-calls。
+           <tools> 中填写运行时已注册的工具名，例如 list_skills / read_skill / run_skill_script，
+           或 MCP 工具名；未注册的工具会被跳过并记录日志。
+  <graph>  每个 <node> 把一个 agent 挂成节点：输入来自共享状态（input 或上游节点 output），
+           输出写回共享状态；<edge> 连接固定流程，<branch> 按输出文本做条件分支。
+           条件表达式支持 contains: / not-contains: / equals: / always。
+-->
+<agent-graph id="research-review" name="投研多智能体示例"
+             description="调研 → 分析 →（含风险时）合规审核 → 汇总">
+  <agents>
+    <agent id="researcher" name="调研助手" max-model-calls="2">
+      <description>收集事实和数据</description>
+      <system-prompt><![CDATA[你是调研助手。根据用户问题列出需要核实的关键事实、数据与信息来源建议，只输出调研要点，不做投资建议。]]></system-prompt>
+    </agent>
+    <agent id="analyst" name="分析助手" max-model-calls="2">
+      <description>基于调研结果给出分析</description>
+      <system-prompt><![CDATA[你是分析助手。基于调研要点给出简明分析结论，并明确列出主要风险与不确定性。]]></system-prompt>
+    </agent>
+    <agent id="compliance" name="合规审核助手" max-model-calls="2">
+      <description>检查结论中的合规风险</description>
+      <system-prompt><![CDATA[你是合规审核助手。检查分析结论是否包含投资建议、收益承诺、绝对化表述或数据来源缺失的问题，输出“通过/需修改”以及理由。]]></system-prompt>
+    </agent>
+    <agent id="writer" name="汇总助手" max-model-calls="2">
+      <description>整理最终回复</description>
+      <system-prompt><![CDATA[你是汇总助手。把调研、分析以及合规审核意见整理成简洁的中文答复；如果提供了合规审核意见，请写明审核结论和必要的风险提示。]]></system-prompt>
+    </agent>
+  </agents>
+  <graph>
+    <node id="research" agent="researcher" output="research" input="input"/>
+    <node id="analysis" agent="analyst" output="analysis" input="input,research"/>
+    <node id="compliance" agent="compliance" output="compliance" input="analysis"/>
+    <node id="summary" agent="writer" output="summary" input="input,research,analysis,compliance"/>
+    <edge from="START" to="research"/>
+    <edge from="research" to="analysis"/>
+    <branch from="analysis" condition="contains:风险" to="compliance" otherwise="summary"/>
+    <edge from="compliance" to="summary"/>
+    <edge from="summary" to="END"/>
+  </graph>
+</agent-graph>
