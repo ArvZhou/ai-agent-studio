@@ -365,9 +365,24 @@ curl -s -X POST http://localhost:8080/api/finxscope/agents/graph/run \
 
 ## 3. 再往上：FinXScope 风格的智能体底座
 
-有了 Agent 循环和 Graph 编排，业务侧还是会遇到一些平台层的问题：每个应用都要自己接鉴权、做意图识别、管理记忆、记录审计、兼容前端协议。这些能力在每个业务里重复建设，质量还参差不齐。
+### 3.1 FinXScope 是什么
 
-行内的 AI 框架在这一点上给了一个比较清晰的参考：把通用能力收拢成 starter 和底座，业务方通过配置和少量扩展点接入。我按这个思路在项目里实现了 FinXScope 风格的本地底座，和 Spring AI Alibaba 的聊天链路打通。
+先把对象讲清楚。FinXScope 是阿里云面向金融行业的一个商业级智能体底座产品。它要解决的核心问题不是"模型不够聪明"，而是：金融业务方要把一个大模型变成能上线的 Agent，缺的往往是模型之外的一整套平台能力——接入网关、意图识别、三层记忆、技能编排、安全合规、审计、可观测。这些能力如果每个业务都从零搭一遍，成本高、质量也参差不齐；FinXScope 的做法是把它们收拢成可复用、可配置的标准件，业务方通过配置和少量扩展点接入，而不是重复造轮子。
+
+对照它的能力地图，本项目里的本地实现大致是这样：
+
+| FinXScope 能力 | 解决什么 | 本地实现 | 入口 / 代码 |
+| --- | --- | --- | --- |
+| 接入网关引擎 | 统一入口、协议适配、身份透传 | 旧版 SSE + AG-UI 双协议；traceId / userId / sessionId 注入 MDC 与响应头；流式生命周期管理 | `FinXScopeFilter`、`FinXScopeGateway`、`AgUiEventTranslator` |
+| 意图引擎 | 读懂用户想问什么，路由到正确技能 | 金融 NER、查询改写（指代消解 / 别名展开 / 术语规范化）、意图树分类、技能映射；支持热更新与回滚 | `intent/` 包 |
+| 统一执行引擎 | 把治理逻辑收在一点，而不是散落各处 | 所有聊天请求统一走"安全 → 意图 → 权限 → 记忆 → 执行 → 记忆写回 → 审计 / 指标"闭环 | `FinXScopeGateway`、`workflow/WorkflowEngine` |
+| 三层记忆 | 会话内上下文 + 跨会话知识 + 用户画像 | STM 滑窗 + 摘要；LTM 词法召回 + 时间衰减；UserProfile 结构化画像 | `memory/` 包 |
+| 三层技能 | 业务能力分层接入，不写死 | YAML 声明式 + `SKILL.md`/脚本 + Java `@Tool` | `finxscope/skills.yml`、`SkillRegistry`、`DeclarativeSkillRegistry` |
+| 安全合规 | 拦截注入、控权限、留痕迹 | Prompt 注入检测、敏感词、User-Agent-Skill 三级权限（NONE / FILTER / REJECT）、全链路审计 | `security/`、`audit/` 包 |
+| 可观测性 | 出问题能查、效果能度量 | 结构化业务日志、指标注册表、审计 JSONL | `observability/`、`AuditService` |
+| TodoList / 编排 | 长流程可控、多 Agent 可编排 | 两级步骤 TodoList + 8 种策略的 WorkflowEngine + XML 多 Agent Graph | `todo/`、`workflow/`、`graph/` |
+
+需要说明的是，本文和仓库里的实现，是基于 FinXScope 的能力地图思路做的一个**本地参考实现**，不是商业版 FinXScope。它不依赖数据库、Redis 或向量库，把每一层都做成能直接跑、能观察的代码，目的是把"金融 Agent 底座到底要哪些能力、每一层在做什么"讲清楚。所以下文再提到"FinXScope"时，指的都是这个本地实现，而不是阿里云产品本身。
 
 ```mermaid
 flowchart TB
@@ -409,7 +424,9 @@ flowchart TB
     D4 -.-> B2
 ```
 
-关于"怎么把底座交到业务手里"，行内框架有两个做法我在项目里也对应实现了：
+### 3.2 怎么把底座交到业务手里
+
+行内框架有两个做法，我在项目里也对应实现了：
 
 - **按需启用 + 默认兜底**。行内 Agent 启动器采用注解启用、自动配置的方式，配置按用途分组（核心模型与 Agent、意图超时、Embedding 超时、缓存过期、MCP 初始化等）。启动时检查 Agent 池，如果业务方没有注册自定义 Agent，就注册一个默认的通用 ReAct Agent 作为兜底；已经有自定义 Agent 时则跳过，避免覆盖。项目里对应的是 `FinXScopeProperties` 的分组配置、`FinXScopeConfiguration` 的基础 Bean 装配，以及 `application.yml` 中各项默认值。
 - **保留一个可以对照的开关**。`FinXScopeModeService` 提供普通模式和 FinXScope 模式的切换：普通模式直接走 `AgentService`，FinXScope 模式走完整网关链路。这个开关最初是为了方便对照，后来发现它对渐进接入也很有用——新业务可以先接底座，再按需要打开某一层能力。
