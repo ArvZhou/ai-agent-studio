@@ -7,6 +7,10 @@ target/
 data/uploads/*
 !data/uploads/.gitkeep
 data/finxscope/
+data/rag/
 mcp-servers/*/node_modules/
 logs/
 *.log
+
+# 行内资料照片（含内部水印，仅本地参考，不提交）
+docs/bank/

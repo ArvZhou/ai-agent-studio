@@ -15,6 +15,8 @@ import com.agentstudio.file.FileStorageService;
 import com.agentstudio.finxscope.config.FinXScopeModeService;
 import com.agentstudio.finxscope.todo.TodoTools;
 import com.agentstudio.mcp.McpToolService;
+import com.agentstudio.rag.KnowledgeTools;
+import com.agentstudio.rag.RagProperties;
 import com.agentstudio.skill.Skill;
 import com.agentstudio.skill.SkillRegistry;
 import com.agentstudio.skill.SkillTools;
@@ -53,6 +55,8 @@ public class AgentService {
     private final ChatModel chatModel;
     private final SkillTools skillTools;
     private final TodoTools todoTools;
+    private final KnowledgeTools knowledgeTools;
+    private final RagProperties ragProperties;
     private final SkillRegistry skillRegistry;
     private final McpToolService mcpToolService;
     private final AgentProperties properties;
@@ -68,6 +72,8 @@ public class AgentService {
     public AgentService(ChatModel chatModel,
                         SkillTools skillTools,
                         TodoTools todoTools,
+                        KnowledgeTools knowledgeTools,
+                        RagProperties ragProperties,
                         SkillRegistry skillRegistry,
                         McpToolService mcpToolService,
                         AgentProperties properties,
@@ -78,6 +84,8 @@ public class AgentService {
         this.chatModel = chatModel;
         this.skillTools = skillTools;
         this.todoTools = todoTools;
+        this.knowledgeTools = knowledgeTools;
+        this.ragProperties = ragProperties;
         this.skillRegistry = skillRegistry;
         this.mcpToolService = mcpToolService;
         this.properties = properties;
@@ -266,6 +274,11 @@ public class AgentService {
         }
         if (mode == FinXScopeModeService.Mode.FINXSCOPE) {
             for (ToolCallback callback : ToolCallbacks.from(todoTools)) {
+                toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
+            }
+        }
+        if (ragProperties.isEnabled()) {
+            for (ToolCallback callback : ToolCallbacks.from(knowledgeTools)) {
                 toolsByName.putIfAbsent(callback.getToolDefinition().name(), callback);
             }
         }
