@@ -50,6 +50,18 @@ ai:
     max-parse-chars: 200000
     max-inline-chars-per-file: 8000
     max-inline-chars-total: 30000
+  # Local RAG (chunk -> embed -> vector store -> search); default embedding is a
+  # deterministic hash/ngram model so the pipeline runs offline and is testable.
+  rag:
+    enabled: ${RAG_ENABLED:true}
+    auto-index-uploads: ${RAG_AUTO_INDEX_UPLOADS:true}
+    data-file: ${RAG_DATA_FILE:./data/rag/vectorstore.json}
+    persist: true
+    chunk-size: 600
+    chunk-overlap: 80
+    top-k: 4
+    min-score: 0.0
+    embedding-dimensions: 256
   # FinXScope-style agent foundation (local, no database required)
   finxscope:
     # 启动默认模式：true=FinXScope 模式，false=普通模式（运行中可通过页面右上角或 /api/finxscope/mode 切换）

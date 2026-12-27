@@ -10,6 +10,7 @@
 - **Agent**：Spring AI Alibaba `ReactAgent`，支持多轮记忆、工具调用、流式输出（SSE）。
 - **模型**：任意 OpenAI 兼容接口（OpenAI、DeepSeek、vLLM、DashScope 兼容模式等），通过环境变量切换；`FinXScopeChatModel` 装饰器统一注入 `X-Trace-Id` / `X-User-Id` 请求头并采集调用指标。
 - **多 Agent Graph**：`finxscope/agents.xml` 用 XML 定义多个 Agent 角色、节点、边与条件分支，`MultiAgentGraphService` 将其编译为 Spring AI Alibaba `StateGraph` 执行，支持热重载。
+- **知识检索（RAG）**：按 Spring AI 标准接口实现的本地 RAG——上传文件自动切块入库、`retrieve_knowledge` 工具供 Agent 检索；默认用确定性的哈希 embedding（离线可跑、可测），可替换为任意真实 `EmbeddingModel` 与 pgvector / Redis / Milvus。
 - **Skills**：三层技能体系 —— `./skills/<name>/SKILL.md` + Python / Node 脚本、`./finxscope/skills.yml` 声明式 YAML 技能、Java `@Tool` Bean（计算 / 文本统计 / TodoList / MCP）；支持页面热加载。
 - **MCP**：作为 MCP 客户端连接外部 MCP Server（stdio / SSE / streamable-http），把服务端工具注入 Agent；项目内附带一个可直接运行的 Node MCP Demo Server。
 - **文件**：上传后立即解析并持久化，聊天时可把附件加入上下文；图片以多模态方式发送给支持视觉的模型。
@@ -30,6 +31,7 @@
 | 可观测性 | `finxscope.biz` 结构化 JSON 日志、内存事件与指标注册表（可桥接 Prometheus） |
 | TodoList | 两级步骤（step / subStep）、单 `IN_PROGRESS` 约束、完成后自动激活下一步、7 个 Agent 工具（`create_todo`、`start_todo_step`、`complete_todo_step` 等） |
 | 多 Agent Graph | `finxscope/agents.xml` 定义 Agent 角色与节点 / 边 / 条件分支；`MultiAgentGraphService` 构建 `StateGraph`，每个节点包装一个 `ReactAgent`，支持热重载与运行结果查看 |
+| 知识检索（RAG） | `com.agentstudio.rag`：切块 → 哈希 embedding → `SimpleVectorStore`（本地 JSON 持久化）；上传自动入库、`retrieve_knowledge` 工具、`/api/rag/*` 接口 |
 
 运行数据写入 `./data/finxscope/`（已忽略）：`audit.jsonl`、`biz.jsonl`、`ltm.json`、`profiles.json`、`todos.json`。
 
@@ -205,6 +207,12 @@ cd ../..
 | `ai.finxscope.data-dir` | `FINXSCOPE_DATA_DIR` | `./data/finxscope` | 审计 / 记忆 / Todo 数据目录 |
 | `ai.finxscope.intent.tree-file` | `FINXSCOPE_INTENT_TREE` | `./finxscope/intent-tree.yml` | 意图树文件 |
 | `ai.finxscope.security.mode` | `FINXSCOPE_PERMISSION_MODE` | `FILTER` | 技能权限模式：`NONE` / `FILTER` / `REJECT` |
+| `ai.rag.enabled` | `RAG_ENABLED` | `true` | 知识检索总开关 |
+| `ai.rag.auto-index-uploads` | `RAG_AUTO_INDEX_UPLOADS` | `true` | 上传文件解析后自动切块入库 |
+| `ai.rag.data-file` | `RAG_DATA_FILE` | `./data/rag/vectorstore.json` | 向量库持久化文件 |
+| `ai.rag.chunk-size` / `chunk-overlap` | - | `600` / `80` | 切块大小与重叠 |
+| `ai.rag.top-k` / `min-score` | - | `4` / `0.0` | 检索数量与相似度阈值 |
+| `ai.rag.embedding-dimensions` | - | `256` | 默认哈希 embedding 维度 |
 
 FinXScope 其余配置（记忆窗口、LTM 召回、安全阈值、审计、TodoList 等）见 `application.yml` 与 [docs/FINXSCOPE.md](docs/FINXSCOPE.md)。
 
@@ -235,6 +243,7 @@ ai-agent-studio/
 │   │   └── workflow/       # 8 种编排策略的共享工作流引擎
 │   ├── file/               # 文件存储、解析器（text/pdf/docx/xlsx/image）
 │   ├── mcp/                # MCP 工具聚合
+│   ├── rag/                # 知识检索（RAG）：切块、embedding、向量库、检索工具与 API
 │   ├── skill/              # Skill 加载、热重载、脚本执行、Agent 工具
 │   └── web/                # REST / SSE 控制器
 ├── src/main/resources/
@@ -399,6 +408,10 @@ await server.connect(new StdioServerTransport());
 | GET | `/api/files/{id}/raw` | 原始文件（图片预览用） |
 | POST | `/api/finxscope/chat/stream` | AG-UI 协议 SSE 聊天（`RUN_STARTED` / `TEXT_MESSAGE_*` / `TOOL_CALL_*` / `RUN_FINISHED` / `RUN_ERROR`） |
 | GET | `/api/finxscope/overview` | FinXScope 各层状态、计数与指标 |
+| GET | `/api/rag/status` | 知识库状态（chunks、切块参数、embedding 维度） |
+| POST | `/api/rag/index` | 手动入库文本。请求体：`{"source":"...","text":"..."}` |
+| POST | `/api/rag/search` | 相似检索。请求体：`{"query":"...","topK":2}` |
+| POST | `/api/rag/clear`、`/api/rag/reload` | 清空 / 重新加载知识库 |
 | GET | `/api/finxscope/agents/graph` | 查看多 Agent 图结构（解析后的 XML） |
 | POST | `/api/finxscope/agents/graph/reload` | 热重载 `finxscope/agents.xml` |
 | POST | `/api/finxscope/agents/graph/run` | 运行多 Agent 图。请求体：`{"input":"...","threadId":"..."}` |

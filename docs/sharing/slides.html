@@ -1093,6 +1093,43 @@ ChatModel finXScopeChatModel(
     </div>
   </section>
 
+  <!-- RAG -->
+  <section class="slide" aria-label="知识检索 RAG">
+    <header class="slide-head">
+      <p class="eyebrow">04 · 知识检索</p>
+      <h2>RAG：把沉淀知识按相关性检索出来</h2>
+      <p class="sub">规范在 Spring AI 核心层（<code class="inline">spring-ai-rag</code> / <code class="inline">spring-ai-vector-store</code>），Alibaba 提供 embedding 模型与 Agent 运行时。</p>
+    </header>
+    <div class="slide-body">
+      <div class="cols grow center-v">
+        <div class="card soft">
+          <span class="card-label">标准流水线</span>
+          <ul class="list">
+            <li><strong>写入</strong>：<code class="inline">DocumentReader</code> → 切块 → <code class="inline">EmbeddingModel</code> → <code class="inline">VectorStore</code></li>
+            <li><strong>检索</strong>：<code class="inline">DocumentRetriever</code>（相似检索）→ <code class="inline">QueryAugmenter</code> 拼进 prompt → LLM</li>
+            <li>核心接口：<code class="inline">Document</code> · <code class="inline">EmbeddingModel</code> · <code class="inline">VectorStore</code> · <code class="inline">SearchRequest</code></li>
+            <li>向量库后端：pgvector / Redis / Milvus / Elasticsearch…（接口不变）</li>
+          </ul>
+        </div>
+        <div class="card accent">
+          <span class="card-label">本项目的落地（com.agentstudio.rag）</span>
+          <ul class="list">
+            <li><strong>切块</strong>：<code class="inline">TextChunker</code> 按字符 + 重叠，段落边界优先</li>
+            <li><strong>向量化</strong>：<code class="inline">HashEmbeddingModel</code>（离线、词法级，可换真实 EmbeddingModel）</li>
+            <li><strong>存储 / 检索</strong>：<code class="inline">RagService</code> + <code class="inline">SimpleVectorStore</code>（本地 JSON）</li>
+            <li><strong>接入</strong>：上传自动入库 · <code class="inline">retrieve_knowledge</code> 工具 · <code class="inline">/api/rag/*</code></li>
+          </ul>
+          <div class="chips">
+            <span class="chip accent">POST /api/rag/index</span><span class="chip accent">POST /api/rag/search</span>
+            <span class="chip teal">@Tool retrieve_knowledge</span>
+          </div>
+        </div>
+      </div>
+      <div class="takeaway"><span class="k">分工</span>文件解析把格式变成文本，RAG 按相关性检索片段，三层记忆记住"这个用户"；三者互补。</div>
+    </div>
+  </section>
+
+
   <!-- 11 · Node orchestration / hooks -->
   <section class="slide" aria-label="节点编排与 Hook">
     <header class="slide-head">
@@ -1338,7 +1375,7 @@ ChatModel finXScopeChatModel(
 
 <nav class="hud" aria-label="幻灯片控制">
   <button type="button" id="prev" aria-label="上一页">←</button>
-  <span class="counter" id="counter" aria-live="polite">01 / 22</span>
+  <span class="counter" id="counter" aria-live="polite">01 / 23</span>
   <button type="button" id="next" aria-label="下一页">→</button>
 </nav>
 <div class="progress" id="progress" aria-label="页进度"></div>

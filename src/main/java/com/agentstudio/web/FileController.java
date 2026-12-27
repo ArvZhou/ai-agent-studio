@@ -9,9 +9,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.agentstudio.file.FileKind;
 import com.agentstudio.file.FileRecord;
 import com.agentstudio.file.FileStorageService;
 import com.agentstudio.file.FileView;
+import com.agentstudio.rag.RagService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -29,10 +33,14 @@ import org.springframework.web.multipart.MultipartFile;
 @RequestMapping("/api/files")
 public class FileController {
 
-    private final FileStorageService storage;
+    private static final Logger log = LoggerFactory.getLogger(FileController.class);
 
-    public FileController(FileStorageService storage) {
+    private final FileStorageService storage;
+    private final RagService ragService;
+
+    public FileController(FileStorageService storage, RagService ragService) {
         this.storage = storage;
+        this.ragService = ragService;
     }
 
     @PostMapping
@@ -42,9 +50,30 @@ public class FileController {
         }
         List<FileView> result = new ArrayList<>();
         for (MultipartFile file : files) {
-            result.add(storage.store(file));
+            FileView view = storage.store(file);
+            result.add(view);
+            indexForRag(view);
         }
         return result;
+    }
+
+    private void indexForRag(FileView view) {
+        if (!ragService.isEnabled() || !ragService.isAutoIndexUploads()) {
+            return;
+        }
+        if (view.kind() == FileKind.IMAGE) {
+            return;
+        }
+        try {
+            String text = storage.parsedText(view.id());
+            if (text == null || text.isBlank()) {
+                return;
+            }
+            ragService.index(view.name(), text, Map.of("fileId", view.id()));
+        }
+        catch (Exception e) {
+            log.warn("Failed to index uploaded file for RAG ({}): {}", view.name(), e.getMessage());
+        }
     }
 
     @GetMapping

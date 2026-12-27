@@ -519,7 +519,7 @@ curl -s -X POST http://localhost:8080/api/finxscope/intent/analyze \
 - 持久化到 MySQL 时拆成"会话线程"和"检查点"两张表，状态数据以 JSON（base64）保存；
 - 检查点表按时间做 RANGE 分区，每天凌晨创建次日分区，可配置自动清理过期分区（默认保留 7 天）。
 
-项目里目前使用 Spring AI Alibaba 的 `MemorySaver` 和本地 JSON 文件；`ShortTermMemory`、`LongTermMemory`、`UserProfileService` 都是独立 Bean，保持接口不变可以换成 Redis 或 PostgreSQL + pgvector。词法召回和向量召回各有取舍：前者零外部依赖、结果可解释，但语义泛化能力有限；做知识问答或长文档检索时，向量检索或混合检索会更合适。
+项目里目前使用 Spring AI Alibaba 的 `MemorySaver` 和本地 JSON 文件；`ShortTermMemory`、`LongTermMemory`、`UserProfileService` 都是独立 Bean，保持接口不变可以换成 Redis 或 PostgreSQL + pgvector。词法召回和向量召回各有取舍：前者零外部依赖、结果可解释，但语义泛化能力有限；做知识问答或长文档检索时，向量检索或混合检索会更合适。项目里的文档知识检索已经单独抽成第 5 章的 RAG 流水线，LTM 的召回逻辑与它思路一致，后续可以复用同一套 embedding 与向量库。
 
 ### 4.5 节点编排：ReAct 运行时与 Hook
 
@@ -632,7 +632,108 @@ MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /ap
 
 ---
 
-## 5. 这套实现的边界
+## 5. 知识检索（RAG）
+
+对话场景里还有一种知识来源：不是用户的个人偏好（那是三层记忆），也不是实时调用的外部系统（那是 MCP），而是"公司内部文档、制度、产品资料"这类沉淀知识。模型本身没有这些内容，需要按相关性检索出来再塞进上下文，这就是 RAG。
+
+### 5.1 规范在哪一层
+
+和 Graph 一样，RAG 的**标准抽象在 Spring AI 核心层**，不在 Spring AI Alibaba 层。`spring-ai-bom` 里有专门的一套模块：
+
+- `spring-ai-rag`：检索增强流水线；
+- `spring-ai-vector-store`：`VectorStore` 抽象与 `SimpleVectorStore`；
+- `spring-ai-advisors-vector-store`：检索 advisor；
+- 文档读取器（`pdf` / `tika` / `markdown` / `jsoup`）和约 20 个向量库后端（`pgvector`、`milvus`、`redis`、`elasticsearch`、`qdrant`……）。
+
+Spring AI Alibaba 参与的是其中两环：DashScope 的 embedding 模型（向量化），以及本文一直在用的 Graph / Agent 运行时（可以作为检索后的执行层）。所以答案是：**RAG 按 Spring AI 标准做，Alibaba 提供 embedding 和 Agent 运行时**。
+
+标准流水线分两段：
+
+```text
+写入（离线）   DocumentReader（读取文档）
+              → TextSplitter / DocumentTransformer（切块）
+              → EmbeddingModel（向量化）
+              → VectorStore（持久化 + 相似检索）
+
+检索（在线）   Query（用户问题）
+              → DocumentRetriever（VectorStoreDocumentRetriever 相似检索）
+              → QueryAugmenter（把检索片段拼进 prompt）
+              → LLM 生成
+```
+
+核心接口是 `Document`（文本 + metadata）、`EmbeddingModel`（`embed()`）、`VectorStore`（`add` / `similaritySearch`）、`SearchRequest` / `SearchResult`。新版 Spring AI 用 `RetrievalAugmentationAdvisor` 包在 `ChatClient` 外面完成"检索 + 增强"；更简单的用法是 `QuestionAnswerAdvisor`。前置还有 `QueryTransformer`（改写 / 多路查询）和检索后 `DocumentJoiner` / 重排。
+
+### 5.2 项目里的实现
+
+项目里新增了 `com.agentstudio.rag` 包，沿用上面的标准接口：
+
+| 环节 | 实现 | 说明 |
+| --- | --- | --- |
+| 读取 | [file/parser/](../../src/main/java/com/agentstudio/file/parser/) | 已有：PDF / Word / Excel / 文本解析成纯文本 |
+| 切块 | [TextChunker.java](../../src/main/java/com/agentstudio/rag/TextChunker.java) | 按字符切块 + 重叠，优先在段落边界断开，对 CJK 和拉丁文本一视同仁 |
+| 向量化 | [HashEmbeddingModel.java](../../src/main/java/com/agentstudio/rag/HashEmbeddingModel.java) | 实现 `EmbeddingModel`：对词元做 FNV-1a 哈希映射到固定维度向量再 L2 归一化，重叠词元 → 正相似度 |
+| 存储 / 检索 | [RagService.java](../../src/main/java/com/agentstudio/rag/RagService.java) | `SimpleVectorStore` + 本地 JSON 持久化，`similaritySearch` 返回 top-k 与分数 |
+| Agent 工具 | [KnowledgeTools.java](../../src/main/java/com/agentstudio/rag/KnowledgeTools.java) | `retrieve_knowledge` 工具，模型按需调用 |
+
+关于 `HashEmbeddingModel` 要诚实说明：它是一个**离线、确定性的词法级 embedding**，不是语义 embedding。它对中文单字 / 二元组、英文单词 / 二元组做哈希，向量归一化后，共享词元的文本得到正余弦相似度。它存在的意义是让"切块 → 向量化 → 向量库 → 相似检索"整条流水线在没有外部模型、没有 Key 的情况下也能跑通和测试。接真实语义检索时，把它换成任意 `EmbeddingModel`（OpenAI / DashScope `text-embedding-v3` / 本地 embedding），其余代码不动——`RagService` 只依赖 `EmbeddingModel` 和 `VectorStore` 接口。
+
+向量库同理：现在用 `SimpleVectorStore`（内存 + 本地 JSON），要上生产换 `spring-ai-starter-vector-store-pgvector` 或 Redis / Milvus 即可，检索接口不变。这个升级路径和 4.4 节三层记忆里提到的 pgvector 是一致的。
+
+### 5.3 怎么接入使用
+
+接入点有三个，互相独立：
+
+1. **上传自动入库**：[FileController.java](../../src/main/java/com/agentstudio/web/FileController.java) 在上传并解析出文本后，默认调 `RagService.index(...)` 把内容切块入库（`ai.rag.auto-index-uploads` 控制，图片跳过）。
+2. **对话中检索**：`KnowledgeTools` 暴露 `retrieve_knowledge` 工具，`AgentService` 在构建 Agent 时把它和 Skills、TodoList、MCP 一起注册（由 `ai.rag.enabled` 控制，普通 / FinXScope 两种模式都可用）。模型判断问题需要文档支撑时调用它，返回片段带来源和相似度。
+3. **直接通过 API**：
+
+```bash
+# 状态
+curl -s http://localhost:8080/api/rag/status
+
+# 手动入库一段文本
+curl -s -X POST http://localhost:8080/api/rag/index \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"产品手册","text":"基金是一种集合投资工具……"}'
+
+# 检索
+curl -s -X POST http://localhost:8080/api/rag/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"新能源有哪些","topK":2}'
+
+# 清空 / 重新加载
+curl -s -X POST http://localhost:8080/api/rag/clear
+curl -s -X POST http://localhost:8080/api/rag/reload
+```
+
+检索工具的核心逻辑很短，就是把检索结果格式化成 prompt 片段：
+
+```java
+@Tool(name = "retrieve_knowledge",
+      description = "从本地知识库检索与问题相关的文本片段。当用户问题需要依据已上传文档、"
+              + "内部资料或需要上下文支撑时调用。返回匹配的片段及其来源。")
+public String retrieveKnowledge(@ToolParam(description = "用于检索的问题或关键词") String query) {
+    if (!ragService.isEnabled()) {
+        return "知识库检索未启用。";
+    }
+    String context = ragService.retrieveContext(query);
+    return context.isBlank() ? "未在知识库中找到相关内容。" : context;
+}
+```
+
+### 5.4 和三层记忆、文件解析的关系
+
+三者的定位不同，别混在一起：
+
+- **文件解析**（`file/parser`）负责"把各种格式变成文本"，是 RAG 的输入来源；
+- **RAG** 负责"从文档知识里按相关性检索片段"，关心的是"哪段内容回答了这个问题"；
+- **三层记忆**（STM / LTM / UserProfile）负责"跨会话记住用户是谁、偏好什么、说过什么"，关心的是"这个用户"。
+
+项目里 `LongTermMemory` 之前用词法召回做跨会话记忆，和现在 RAG 的哈希 embedding 本质是同一个思路的两个用途；以后 LTM 也可以直接复用同一套 `EmbeddingModel` + 向量库，把"用户记忆"和"文档知识"放在同一套基础设施上，只是按 metadata 区分作用域。
+
+---
+
+## 6. 这套实现的边界
 
 这个项目的定位是本地可运行的参考实现，尽量做到零外部依赖、能直接观察每一步。和真实生产环境相比，有几处是明确简化的，列出供接入时参考：
 
@@ -644,7 +745,7 @@ MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /ap
 | 脚本执行 | 本地进程 + 路径校验 + 超时 | 容器或沙箱隔离、只读挂载、网络白名单、资源配额 |
 | 限流与配额 | 无 | 按用户、租户、模型、工具维度的限流和配额 |
 | 效果评测 | 单元测试覆盖主要模块 | 固定的评测集，覆盖意图命中、工具调用和回答质量 |
-| 知识检索 | 文件解析 + 词法长期记忆 | 向量库、引用溯源、重排 |
+| 知识检索 | RAG 流水线（切块 + 哈希 embedding + SimpleVectorStore） | 语义 embedding（DashScope / OpenAI）、pgvector / Redis、引用溯源、重排 |
 | 多 Agent 编排 | 单 ReAct Agent + 工作流引擎 + TodoList + XML 多 Agent 图 | Agent 注册与发现、多 Agent 交接、跨进程编排与人工介入 |
 | 模型接入 | 直连 OpenAI 兼容接口 | 模型网关、降级、缓存、token 计量 |
 | 监控告警 | 内存指标 + JSONL 日志 | Prometheus / OpenTelemetry、日志平台、告警 |
@@ -654,7 +755,7 @@ MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /ap
 
 ---
 
-## 6. 小结
+## 7. 小结
 
 回头看整个过程，每一层其实都在解决上一层暴露出来的问题：
 
@@ -682,6 +783,7 @@ MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /ap
 | 审计与可观测 | [finxscope/audit/](../../src/main/java/com/agentstudio/finxscope/audit/)、[finxscope/observability/](../../src/main/java/com/agentstudio/finxscope/observability/) |
 | TodoList | [finxscope/todo/](../../src/main/java/com/agentstudio/finxscope/todo/) |
 | 工作流引擎 | [finxscope/workflow/](../../src/main/java/com/agentstudio/finxscope/workflow/) |
+| 知识检索（RAG） | [rag/](../../src/main/java/com/agentstudio/rag/)、[FileController.java](../../src/main/java/com/agentstudio/web/FileController.java) |
 | 声明式技能 | [finxscope/skills.yml](../../finxscope/skills.yml) |
 | 意图树 | [finxscope/intent-tree.yml](../../finxscope/intent-tree.yml) |
 | 项目说明 | [README.md](../../README.md)、[FINXSCOPE.md](../FINXSCOPE.md) |
@@ -704,8 +806,12 @@ MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /ap
 | GET | `/api/finxscope/agents/graph` | 查看多 Agent 图结构（解析后的 XML） |
 | POST | `/api/finxscope/agents/graph/reload` | 热重载 `finxscope/agents.xml` |
 | POST | `/api/finxscope/agents/graph/run` | 运行多 Agent 图（body: `input`、`threadId`） |
+| GET | `/api/rag/status` | 知识库状态（chunks、切块参数、embedding 维度） |
+| POST | `/api/rag/index` | 手动入库一段文本（body: `source`、`text`、`metadata?`） |
+| POST | `/api/rag/search` | 相似检索（body: `query`、`topK?`） |
+| POST | `/api/rag/clear` / `/api/rag/reload` | 清空 / 重新加载知识库 |
 | GET | `/api/mcp/tools` | MCP 工具列表 |
 
 ---
 
-*文档版本：2026-12-26 · 配套项目 `ai-agent-studio`*
+*文档版本：2026-12-27 · 配套项目 `ai-agent-studio`*
