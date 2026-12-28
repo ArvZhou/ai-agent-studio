@@ -1,8 +1,10 @@
 # 从 ReAct 到 FinXScope：一个 AI Agent 框架落地过程中的设计与实现
 
-这段时间围绕 AI Agent 做了一些整理：一边看行内若干 AI 基础设施库的设计（下面只保留通用思路，不涉及内部包名、类名或具体配置），一边用 Spring AI、Spring AI Alibaba 搭了一个可以本地运行的项目 Agent Studio，把这些工程问题在代码里过了一遍。
+> **说明**：本文的写作与项目设计受到行内实现框架的启发，是在对其设计思路做抽象的基础上完成的本地实践；文中不涉及内部包名、类名、具体配置或业务数据。文中的 FinXScope 指按公开能力地图做的本地参考实现，不是阿里云商业版产品（详见 3.1）。
 
-这篇文章按"一个 Agent 如何一步步长成框架"的顺序来写：先看最小的 ReAct 循环，以及它底层的 OpenAI 兼容模型接入和 ChatModel 封装；再看 Graph 编排，最后看 FinXScope 风格的智能体底座；然后顺着一次请求的路径，分别聊网关控制、安全控制、意图与记忆、节点编排、工具接入、流式封装和验证方式。文中提到的代码都在仓库里，可以直接对照阅读。
+这段时间围绕 AI Agent 做了一些整理：一边参考了一些企业级 AI 基础设施库的设计思路（下面只保留通用做法），一边用 Spring AI、Spring AI Alibaba 搭了一个可以本地运行的项目 Agent Studio，把这些工程问题在代码里过了一遍。
+
+这篇文章按"一个 Agent 如何一步步长成框架"的顺序来写：先看最小的 ReAct 循环，以及它底层的 OpenAI 兼容模型接入和 ChatModel 封装；再看 Graph 编排，最后看 FinXScope 风格的智能体底座；然后顺着一次请求的路径，分别聊网关控制、安全控制、意图与记忆、节点编排、工具接入、流式封装和验证方式。文中提到的代码都在配套的 Agent Studio 项目里，可以直接对照阅读。
 
 ---
 
@@ -39,7 +41,7 @@ ReactAgent built = ReactAgent.builder()
 
 这里已经能看到几个后面会反复出现的东西：
 
-- **工具集合**：本项目的工具来自三处——本地 Skills 的 `@Tool` 方法（`list_skills` / `read_skill` / `run_skill_script`）、TodoList 的 7 个工具、以及通过 MCP 接入的外部工具。不同来源可能注册同名工具，所以构造时用 `toolsByName.putIfAbsent(...)` 按名称去重。
+- **工具集合**：本项目的工具来自四处——本地 Skills 的 `@Tool` 方法（`list_skills` / `read_skill` / `run_skill_script`）、TodoList 的 7 个工具（仅 FinXScope 模式）、知识检索工具 `retrieve_knowledge`（由 `ai.rag.enabled` 控制），以及通过 MCP 接入的外部工具。不同来源可能注册同名工具，所以构造时用 `toolsByName.putIfAbsent(...)` 按名称去重。
 - **会话检查点**：`saver(memorySaver)` 按 `threadId` 保存会话状态，同一会话的多轮对话因此能连续起来。
 - **调用上限**：`ModelCallLimitHook` 限制模型调用次数（默认 20），避免模型在工具和回答之间反复横跳。
 
@@ -47,7 +49,96 @@ ReactAgent built = ReactAgent.builder()
 
 到这里可以发现，一次 ReAct 实际上是由一次或多次模型调用串起来的。无论是单 Agent、多 Agent 还是 Graph 里的每个节点，最后都会落到"发一个 HTTP 请求给模型，拿回结果"这件事上。下面先把这层最底部的模型接入规范和 `ChatModel` 封装讲清楚，后面的编排和治理才有落点。
 
-### 1.2 模型接入用的是 OpenAI 兼容规范
+### 1.2 工具从哪里来：MCP 与 Skills
+
+前面反复说"模型调用工具"，但工具本身是怎么接到 Agent 上的？在真实项目里，工具通常不是一个个写死在 Agent 里的函数，而是来自两类更通用的载体：**MCP** 和 **Skills**。它们经常一起出现，但定位并不相同。
+
+#### MCP：把外部能力标准化地接进来
+
+MCP（Model Context Protocol）是一套开放协议，基于 JSON-RPC 2.0，解决的是"不同的 AI 应用如何用统一方式连接外部工具、数据和提示词"的问题。模型本身不直接连接 MCP Server，中间隔着一个 MCP Client：Client 先和 Server 握手（`initialize`），再发现能力（`tools/list`、`resources/list`、`prompts/list`），调用时发送 `tools/call`。常见传输方式有三种：
+
+| 传输方式 | 工作方式 | 适合场景 |
+| --- | --- | --- |
+| `stdio` | Client 把 Server 作为子进程启动，通过标准输入输出交换 JSON-RPC；日志只能写 stderr，否则会污染协议 | 本地工具、单机集成，例如文件系统、数据库客户端 |
+| `SSE` | 通过 HTTP 长连接由 Server 推送事件 | 远程服务，较早期的 HTTP 方案 |
+| `Streamable HTTP` | 基于 HTTP 的流式请求 / 响应 | 远程服务，新的推荐方案 |
+
+可以把它理解成"工具的 USB-C 接口"：工具方只实现一次 MCP Server，任何支持 MCP 的客户端（不同的 Agent 框架、IDE、桌面应用）都能接入，不需要为每个宿主单独写适配。
+
+项目里的实现：
+
+- 依赖 `spring-ai-starter-mcp-client`，配置在 `spring.ai.mcp.client.*`。默认关闭（`MCP_ENABLED=false`），避免本地没有 Node 或 Server 时启动失败。
+- `McpToolService` 通过 `ObjectProvider<ToolCallbackProvider>` 收集所有已连接 MCP Server 暴露的工具，包装成 Spring AI 的 `ToolCallback` 并按工具名去重。
+- `AgentService.ensureAgent()` 把这些 `ToolCallback` 和本地 Skills、TodoList、知识检索工具放在同一个列表里交给 `ReactAgent`；对模型来说，MCP 工具和本地工具在使用上没有区别。
+- 项目自带一个 Node Demo Server `mcp-servers/demo/server.mjs`（使用官方 `@modelcontextprotocol/sdk`，通过 `StdioServerTransport` 提供 `get_time`、`add_numbers`、`echo` 三个工具），用 `mcp-demo` profile 启动应用即可拉起：
+
+```yaml
+# application-mcp-demo.yml（节选）
+spring:
+  ai:
+    mcp:
+      client:
+        enabled: true
+        stdio:
+          connections:
+            demo:
+              command: node
+              args:
+                - ./mcp-servers/demo/server.mjs
+```
+
+启动后 `GET /api/mcp/tools` 可以看到工具清单。一次调用的路径是：模型输出 `tool_call` → `ReactAgent` 的 Tool 节点执行对应的 `ToolCallback` → MCP Client 发送 `tools/call` JSON-RPC → MCP Server 执行并返回结果 → 作为 `role=tool` 消息回填给模型。MCP 的价值在于工具运行在独立进程或远端服务里，可以跨应用复用；代价是多了一层协议和进程 / 网络管理。
+
+#### Skills：给 Agent 的"操作手册 + 脚本"
+
+Skills 不是协议，也不是独立服务，而是一种更轻的组织方式：把一个具体任务的做法打包成一个目录，交给 Agent 按需阅读。
+
+```text
+skills/calculator/
+├── SKILL.md          # frontmatter（name / description / version）+ 正文说明
+└── scripts/
+    └── calc.py       # 可选：Python / Node 脚本
+```
+
+`SKILL.md` 的 frontmatter 决定技能名称和一句话描述，正文写清楚什么时候用、脚本参数怎么传、输出是什么样：
+
+```markdown
+---
+name: calculator
+description: "安全地计算数学表达式（加减乘除、幂、括号、sqrt/sin/cos/log 等函数）。"
+version: 1.0.0
+---
+
+# Calculator
+
+当用户需要算术计算时使用本 skill。
+调用 run_skill_script(skill="calculator", script="scripts/calc.py", args=["(2+3)*4"])。
+```
+
+和 MCP 相比，Skills 解决的是另一类问题：很多能力其实已经有现成工具（shell、HTTP、内部 API），真正缺的是"这件事该怎么做、参数怎么拼、结果怎么解读"的流程知识。把这些写成 Markdown，模型会像人看操作手册一样去读，比把每个流程固化成 Java 工具灵活得多。
+
+项目里的实现分几层：
+
+1. **加载与热更新**：`SkillRegistry` 启动时扫描 `./skills/*/SKILL.md`（放在项目目录，不打进 jar），解析 frontmatter 和 `scripts/` 下的脚本；页面的刷新按钮或 `POST /api/skills/reload` 可以重新加载，版本号递增后下一次对话会重建 Agent，但复用同一个 `MemorySaver`，历史不丢。
+2. **渐进式披露**：系统提示里只放每个技能的 `name + description + scripts 列表`（`promptIndex()`）；模型决定使用某个技能时先调用 `list_skills` 确认，再调用 `read_skill` 读取完整 `SKILL.md`，最后调用 `run_skill_script` 执行脚本。正文不常驻上下文，避免一次性塞入大量说明。
+3. **脚本执行**：`ScriptRunner` 用 `ProcessBuilder` 启动 `python3` 或 `node` 子进程（不经过 shell），工作目录固定为技能目录；只允许运行 `<skill>/scripts/` 下的真实文件（规范化路径 + `toRealPath()`，阻止 `..` 和符号链接逃逸）；默认 60 秒超时、输出最多 2 万字符、参数个数与长度受限。失败时把真实 exitCode / stderr 返回给模型，让模型自行修正。
+4. **三层技能**：除了目录技能，还支持 `finxscope/skills.yml` 的 YAML 声明式技能（纯说明，适合合规提示、输出模板）和 Java `@Tool` Bean（计算、统计、TodoList 等代码内能力），后文 4.6 节展开。
+5. **显式指定**：输入框输入 `/` 可以强制本次使用某个技能，后端把对应 `SKILL.md` 注入用户消息，要求模型按说明执行脚本。
+
+把两者放在一起对比：
+
+| 维度 | MCP | Skills |
+| --- | --- | --- |
+| 本质 | 跨应用的开放协议 | 本地目录：说明书 + 可选脚本 |
+| 运行位置 | 独立的 MCP Server 进程或远端服务 | 宿主应用内的文件，脚本由宿主工具执行 |
+| 暴露内容 | tools / resources / prompts | Markdown 说明 + scripts/ |
+| 模型如何感知 | Client 发现工具后包装成 `ToolCallback` | 技能目录进系统提示，正文按需 `read_skill` |
+| 执行方式 | MCP Client 发 `tools/call` | 本地工具 `run_skill_script` 起子进程 |
+| 适合场景 | 复用已有系统、跨团队 / 跨应用共享工具 | 轻量流程、参数约定、内部知识与脚本封装 |
+
+一句话总结：**MCP 负责"把工具标准化地接进来"，Skills 负责"把做法写下来教给模型"**。两者不冲突，同一个 Agent 可以同时挂 MCP 工具和 Skills；本项目的 ReactAgent 里两者最终都以 `ToolCallback` 的形式出现在模型工具列表中。
+
+### 1.3 模型接入用的是 OpenAI 兼容规范
 
 项目统一走 OpenAI 兼容的 Chat Completions 规范，OpenAI、DeepSeek、阿里云百炼（compatible-mode）、本地 vLLM 都只改配置即可切换：
 
@@ -77,9 +168,9 @@ data: [DONE]
 - `reasoning_content` 是独立字段，需要单独透传；
 - `usage` 一般只在最后一个 chunk 返回。
 
-行内定制的 OpenAI 客户端把这些协议细节收在适配层：SSE 解析与分片合并、`userId` 校验和请求头透传、多模态、`reasoningContent` 透传、`enable_thinking` 开关。这一层做稳了，上层 Agent 代码才能不感知各家差异。
+成熟的 OpenAI 客户端通常会把这些协议细节收在适配层：SSE 解析与分片合并、`userId` 校验和请求头透传、多模态、`reasoningContent` 透传、`enable_thinking` 开关。这一层做稳了，上层 Agent 代码才能不感知各家差异。
 
-### 1.3 Spring AI 的 ChatModel 抽象
+### 1.4 Spring AI 的 ChatModel 抽象
 
 Spring AI 把上面的协议抽象成 `ChatModel` 接口：`ChatResponse call(Prompt)` 和 `Flux<ChatResponse> stream(Prompt)`。`Prompt` 是一组 `Message`（system / user / assistant / tool）加本次 `ChatOptions`；`ChatResponse` 是 `Generation` 列表加 metadata（usage、finish reason 等）。
 
@@ -93,11 +184,11 @@ Spring AI 把上面的协议抽象成 `ChatModel` 接口：`ChatResponse call(Pr
 
 职责也就分开了：协议差异留在 `OpenAiApi` / `OpenAiChatModel`；请求上下文和业务指标适合在 `ChatModel` 外层做装饰；循环、工具权限和审计属于运行时与网关。
 
-### 1.4 项目里的 ChatModel 封装
+### 1.5 项目里的 ChatModel 封装
 
 项目里就是一层很薄的装饰器：
 
-- [ChatModelConfig.java](../../src/main/java/com/agentstudio/config/ChatModelConfig.java) 用 `@Primary` 把自动装配的 `openAiChatModel` 包一层：
+- `src/main/java/com/agentstudio/config/ChatModelConfig.java` 用 `@Primary` 把自动装配的 `openAiChatModel` 包一层：
 
 ```java
 @Bean
@@ -108,7 +199,7 @@ public ChatModel finXScopeChatModel(@Qualifier("openAiChatModel") ChatModel open
 }
 ```
 
-- [FinXScopeChatModel.java](../../src/main/java/com/agentstudio/agent/model/FinXScopeChatModel.java) 实现 `ChatModel`，`call` / `stream` 委托给底层，额外做两件事：附加请求头、记录指标。核心是：
+- `src/main/java/com/agentstudio/agent/model/FinXScopeChatModel.java` 实现 `ChatModel`，`call` / `stream` 委托给底层，额外做两件事：附加请求头、记录指标。核心是：
 
 ```java
 private Prompt withRequestHeaders(Prompt prompt) {
@@ -277,7 +368,7 @@ stateGraph.addConditionalEdges(graphRef(branch.from()), AsyncEdgeAction.edge_asy
       <system-prompt><![CDATA[你是分析助手。基于调研要点给出简明分析结论，并明确列出主要风险与不确定性。]]></system-prompt>
     </agent>
     <agent id="compliance" name="合规审核助手" max-model-calls="2">
-      <system-prompt><![CDATA[你是合规审核助手。检查分析结论是否包含投资建议、收益承诺、绝对化表述或数据来源缺失的问题，输出“通过/需修改”以及理由。]]></system-prompt>
+      <system-prompt><![CDATA[你是合规审核助手。检查分析结论是否包含投资建议、收益承诺、绝对化表述或数据来源缺失的问题，输出"通过/需修改"以及理由。]]></system-prompt>
     </agent>
     <agent id="writer" name="汇总助手" max-model-calls="2">
       <system-prompt><![CDATA[你是汇总助手。把调研、分析以及合规审核意见整理成简洁的中文答复。]]></system-prompt>
@@ -367,7 +458,7 @@ curl -s -X POST http://localhost:8080/api/finxscope/agents/graph/run \
 
 ### 3.1 FinXScope 是什么
 
-先把对象讲清楚。FinXScope 是阿里云面向金融行业的一个商业级智能体底座产品。它要解决的核心问题不是"模型不够聪明"，而是：金融业务方要把一个大模型变成能上线的 Agent，缺的往往是模型之外的一整套平台能力——接入网关、意图识别、三层记忆、技能编排、安全合规、审计、可观测。这些能力如果每个业务都从零搭一遍，成本高、质量也参差不齐；FinXScope 的做法是把它们收拢成可复用、可配置的标准件，业务方通过配置和少量扩展点接入，而不是重复造轮子。
+先把对象讲清楚。FinXScope 是阿里云新金融技术服务团队基于 AgentScope Java 构建的金融级智能体底座（[公开介绍](https://java.agentscope.io/v2.1.0-beta2/zh/blogs/usecases/finxscope)）。它要解决的核心问题不是"模型不够聪明"，而是：金融业务方要把一个大模型变成能上线的 Agent，缺的往往是模型之外的一整套平台能力——接入网关、意图识别、三层记忆、技能编排、安全合规、审计、可观测。这些能力如果每个业务都从零搭一遍，成本高、质量也参差不齐；FinXScope 的做法是把它们收拢成可复用、可配置的标准件，业务方通过配置和少量扩展点接入，而不是重复造轮子。
 
 对照它的能力地图，本项目里的本地实现大致是这样：
 
@@ -382,7 +473,7 @@ curl -s -X POST http://localhost:8080/api/finxscope/agents/graph/run \
 | 可观测性 | 出问题能查、效果能度量 | 结构化业务日志、指标注册表、审计 JSONL | `observability/`、`AuditService` |
 | TodoList / 编排 | 长流程可控、多 Agent 可编排 | 两级步骤 TodoList + 8 种策略的 WorkflowEngine + XML 多 Agent Graph | `todo/`、`workflow/`、`graph/` |
 
-需要说明的是，本文和仓库里的实现，是基于 FinXScope 的能力地图思路做的一个**本地参考实现**，不是商业版 FinXScope。它不依赖数据库、Redis 或向量库，把每一层都做成能直接跑、能观察的代码，目的是把"金融 Agent 底座到底要哪些能力、每一层在做什么"讲清楚。所以下文再提到"FinXScope"时，指的都是这个本地实现，而不是阿里云产品本身。
+需要说明的是，本文和配套项目里的实现，是基于 FinXScope 的能力地图思路做的一个**本地参考实现**，不是商业版 FinXScope。它不依赖数据库、Redis 或向量库，把每一层都做成能直接跑、能观察的代码，目的是把"金融 Agent 底座到底要哪些能力、每一层在做什么"讲清楚。所以下文再提到"FinXScope"时，指的都是这个本地实现，而不是阿里云产品本身。
 
 ```mermaid
 flowchart TB
@@ -426,9 +517,9 @@ flowchart TB
 
 ### 3.2 怎么把底座交到业务手里
 
-行内框架有两个做法，我在项目里也对应实现了：
+工程上有两个做法值得参考，我在项目里也分别对应实现了：
 
-- **按需启用 + 默认兜底**。行内 Agent 启动器采用注解启用、自动配置的方式，配置按用途分组（核心模型与 Agent、意图超时、Embedding 超时、缓存过期、MCP 初始化等）。启动时检查 Agent 池，如果业务方没有注册自定义 Agent，就注册一个默认的通用 ReAct Agent 作为兜底；已经有自定义 Agent 时则跳过，避免覆盖。项目里对应的是 `FinXScopeProperties` 的分组配置、`FinXScopeConfiguration` 的基础 Bean 装配，以及 `application.yml` 中各项默认值。
+- **按需启用 + 默认兜底**。采用注解启用、自动配置的方式，配置按用途分组（核心模型与 Agent、意图超时、Embedding 超时、缓存过期、MCP 初始化等）。启动时检查 Agent 池：如果业务方没有注册自定义 Agent，就注册一个默认的通用 ReAct Agent 作为兜底；已经有自定义 Agent 时则跳过，避免覆盖。项目里对应的是 `FinXScopeProperties` 的分组配置、`FinXScopeConfiguration` 的基础 Bean 装配，以及 `application.yml` 中各项默认值。
 - **保留一个可以对照的开关**。`FinXScopeModeService` 提供普通模式和 FinXScope 模式的切换：普通模式直接走 `AgentService`，FinXScope 模式走完整网关链路。这个开关最初是为了方便对照，后来发现它对渐进接入也很有用——新业务可以先接底座，再按需要打开某一层能力。
 
 ---
@@ -439,7 +530,7 @@ flowchart TB
 
 ### 4.1 网关与接入控制
 
-请求先到 `FinXScopeFilter`（仅 `/api/**` 且 FinXScope 模式开启时生效）。它不仅责：
+请求先到 `FinXScopeFilter`（仅 `/api/**` 且 FinXScope 模式开启时生效）。它负责：
 
 - 读取 `X-Trace-Id`、`X-User-Id`、`X-Session-Id`，做字符清洗与长度限制后写入 MDC 和 `TraceContext`；
 - 把 `traceId` 回写到响应头，方便调用方和服务端日志对齐；
@@ -475,9 +566,7 @@ flowchart TB
 
 **审计留痕**由 `AuditService` 完成。每次请求一条记录，包含输入、改写后的文本、意图与置信度、安全动作与原因、有效技能、工具调用列表、助手回复预览、耗时和最终状态。它和 `traceId`、业务日志一起，构成了事后排查的基础。
 
-行内框架在链路安全上还多了一层传输侧的考虑：入站请求体解密（WebFilter 读取安全报文头，缓存原始请求并重建请求）和流式响应加密（自定义 SSE 编码器，对事件数据序列化后加密输出），两个方向都支持开关和排除路径。这对接在统一安全网关后面的服务比较实用。项目里的本地实现没有复刻加解密部分，只保留了 `traceId` 透传和上下文，实际接入时应沿用行内的传输安全组件。
-
-另外，在阅读行内代码时注意到一个值得警惕的写法：为了联调方便，有的 HTTP 客户端会配置"信任所有证书 + 忽略主机名校验"。这种配置只适合测试环境，放到生产会带来中间人攻击风险，正规做法还是标准 TLS 双向校验。
+生产环境里，链路安全通常还会多一层传输侧的考虑：入站请求体解密和流式响应加密等，两条链路都支持开关和排除路径，对接在统一安全网关后面的服务时比较实用。项目里的本地实现没有复刻加解密部分，只保留了 `traceId` 透传和上下文，实际接入时可以配合网关的传输安全能力。
 
 ### 4.3 意图分析与路由
 
@@ -530,11 +619,11 @@ curl -s -X POST http://localhost:8080/api/finxscope/intent/analyze \
 
 这些数据写入 `data/finxscope/` 下的 `ltm.json`、`profiles.json`，重启后加载。写回时机在响应结束之后：STM 同步追加，LTM 和画像默认放到后台线程执行，不阻塞对话输出。
 
-行内框架在检查点持久化上的做法有一些可以直接参考的地方：
+生产环境中，检查点持久化通常还有这些考虑：
 
-- 内存检查点有容量上限（例如最多 20 个会话、每个会话 50 个检查点），超限淘汰较旧的数据，避免内存无限增长；
-- 持久化到 MySQL 时拆成"会话线程"和"检查点"两张表，状态数据以 JSON（base64）保存；
-- 检查点表按时间做 RANGE 分区，每天凌晨创建次日分区，可配置自动清理过期分区（默认保留 7 天）。
+- 内存检查点设容量上限（例如限制会话数与每个会话的检查点数），超限淘汰较旧的数据，避免内存无限增长；
+- 持久化到数据库时通常拆成"会话线程"和"检查点"两张表，状态数据以 JSON 保存；
+- 检查点表按时间做分区，定时创建新分区并配置过期清理。
 
 项目里目前使用 Spring AI Alibaba 的 `MemorySaver` 和本地 JSON 文件；`ShortTermMemory`、`LongTermMemory`、`UserProfileService` 都是独立 Bean，保持接口不变可以换成 Redis 或 PostgreSQL + pgvector。词法召回和向量召回各有取舍：前者零外部依赖、结果可解释，但语义泛化能力有限；做知识问答或长文档检索时，向量检索或混合检索会更合适。项目里的文档知识检索已经单独抽成第 5 章的 RAG 流水线，LTM 的召回逻辑与它思路一致，后续可以复用同一套 embedding 与向量库。
 
@@ -544,7 +633,7 @@ curl -s -X POST http://localhost:8080/api/finxscope/intent/analyze \
 
 工具在构造时按名称去重后一起交给 `ReactAgent`，并根据当前模式决定是否加载 TodoList 工具。系统提示词也按模式生成两份：FinXScope 模式会说明上下文标记、技能规则和 TodoList 用法；普通模式只保留基础能力说明。
 
-行内框架在这方面有一个比较成熟的扩展方式：在 Builder 里默认注入一组 Hook / Interceptor，把治理逻辑从业务代码里挪出来。按能力整理大致是这样：
+企业级框架通常会在 Builder 里默认注入一组 Hook / Interceptor，把治理逻辑从业务代码里挪出来。按能力整理大致是这样：
 
 | 机制 | 想解决的问题 | 本项目的对应实现 |
 | --- | --- | --- |
@@ -555,7 +644,7 @@ curl -s -X POST http://localhost:8080/api/finxscope/intent/analyze \
 | 工具回调合并去重 + 白名单 | 工具重名、越权调用 | `putIfAbsent` 去重；`PermissionService` 控制可用技能 |
 | 输出 Schema（结构化输出） | 需要稳定 JSON 输出 | 项目里未接入，预留了扩展位置 |
 
-行内实现里还有一类更贴近底层的扩展点——自定义的 LLM 节点和工具节点：LLM 节点支持流式/同步双模式、失败重试（默认 3 次）、从线程上下文读取自定义网关参数和模型参数并透传、记录调用日志；工具节点支持串行和并行执行（信号量限流、超时取消），工具异常不向上抛而是转成错误消息返回给模型，让模型自行调整。这种"异常变成可读的结果交给模型"的做法，和本项目中让脚本失败时返回真实 stderr 的思路是一致的。
+更贴近底层的框架通常还会暴露自定义 LLM 节点和工具节点：LLM 节点支持流式 / 同步双模式、失败重试、从线程上下文读取自定义网关参数和模型参数并透传、记录调用日志；工具节点支持串行和并行执行（信号量限流、超时取消），工具异常不向上抛而是转成错误消息返回给模型，让模型自行调整。这种"异常变成可读的结果交给模型"的做法，和本项目中让脚本失败时返回真实 stderr 的思路是一致的。
 
 ### 4.6 工具接入：Skills 与 MCP
 
@@ -563,7 +652,7 @@ Agent 能不能干活，取决于工具好不好接。项目里主要包括两�
 
 **MCP（Model Context Protocol）**。Spring AI 提供 MCP 客户端，支持 stdio、SSE 和 streamable-http 三种连接方式。配置好连接后，远端工具会作为 `ToolCallback` 注入 Agent。项目自带一个 Node 写的 Demo Server（`mcp-servers/demo`），提供 `get_time`、`add_numbers`、`echo` 三个工具，启动 `mcp-demo` profile 后即可看到。
 
-行内框架在标准 MCP 之上补充了一些面向企业系统的细节：服务定义、工具定义、业务参数与技术参数分离、工具元信息；调用失败时可以选择重试、停止或回滚，并分别限制最大重试次数、最大调用次数和超时时间；工具类型除了普通工具，还兼容 XML / JSON 报文外呼等不同外部系统接入方式。这些设计在对接大量存量系统时比较实用。
+面向企业系统时，落地 MCP 通常还要补充一些细节：服务定义、工具定义、业务参数与技术参数分离、工具元信息；调用失败时可以选择重试、停止或回滚，并分别限制最大重试次数、最大调用次数和超时时间；工具类型除了普通工具，还兼容 XML / JSON 报文外呼等不同外部系统接入方式。这些设计在对接大量存量系统时比较实用。
 
 **Skills**。如果每个外部能力都要写一个 MCP Server，成本偏高，所以项目还提供了更轻的方式，共三层：
 
@@ -596,7 +685,7 @@ Agent 能不能干活，取决于工具好不好接。项目里主要包括两�
 | `done` | `RUN_FINISHED`（含 outcome、耗时） |
 | `error` | `RUN_ERROR` |
 
-模型适配层还有两个容易忽略的细节：一是流式返回的 `tool_calls` 参数可能被拆成多个 chunk，需要在适配层拼接完整后再解析（行内是定制 OpenAI 客户端里做的分片合并，本项目使用的 Spring AI 客户端已经处理了这部分，见 1.2 / 1.4 节）；二是上下文透传——行内会在请求中强制校验 `userId` 并通过请求头透传给模型网关，本项目则通过 `FinXScopeChatModel` 把 `traceId`、`userId` 写入模型请求头，同时也带到事件和审计记录中。
+模型适配层还有两个容易忽略的细节：一是流式返回的 `tool_calls` 参数可能被拆成多个 chunk，需要在适配层拼接完整后再解析（不少自研 OpenAI 客户端会在适配层做分片合并，本项目使用的 Spring AI 客户端已经处理了这部分，见 1.3 / 1.5 节）；二是上下文透传——有些实现会在请求中强制校验 `userId` 并通过请求头透传给模型网关，本项目则通过 `FinXScopeChatModel` 把 `traceId`、`userId` 写入模型请求头，同时也带到事件和审计记录中。
 
 SSE 侧还有一些工程细节：终态只允许触发一次；客户端断开时把审计标记为 `ABORTED`；发送失败只记录 debug 日志，不中断后续清理；结束时统一完成流。这些处理不复杂，但少一个就容易出现资源泄漏或审计缺漏。
 
@@ -645,7 +734,7 @@ curl -s http://localhost:8080/api/finxscope/metrics
 curl -s http://localhost:8080/api/finxscope/overview | head -c 800
 ```
 
-MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /api/mcp/tools` 可以看到三个示例工具，问"现在几点？"时模型会自动调用 `get_time`。项目里还附带了 35 个单元测试，覆盖意图引擎、记忆、输入安全、权限、TodoList、工作流、技能加载、ChatModel 封装和多 Agent 图等模块，改动之后可以先用它们做一轮回归。
+MCP Demo 用 `./run.sh -Dspring-boot.run.profiles=mcp-demo` 启动后，`GET /api/mcp/tools` 可以看到三个示例工具，问"现在几点？"时模型会自动调用 `get_time`。项目里还附带了 47 个单元测试（15 个测试类），覆盖意图引擎、记忆、输入安全、权限、TodoList、工作流、技能加载、ChatModel 封装、多 Agent 图、RAG 和 AG-UI 事件翻译等模块，改动之后可以先用它们做一轮回归。
 
 ---
 
@@ -686,11 +775,11 @@ Spring AI Alibaba 参与的是其中两环：DashScope 的 embedding 模型（�
 
 | 环节 | 实现 | 说明 |
 | --- | --- | --- |
-| 读取 | [file/parser/](../../src/main/java/com/agentstudio/file/parser/) | 已有：PDF / Word / Excel / 文本解析成纯文本 |
-| 切块 | [TextChunker.java](../../src/main/java/com/agentstudio/rag/TextChunker.java) | 按字符切块 + 重叠，优先在段落边界断开，对 CJK 和拉丁文本一视同仁 |
-| 向量化 | [HashEmbeddingModel.java](../../src/main/java/com/agentstudio/rag/HashEmbeddingModel.java) | 实现 `EmbeddingModel`：对词元做 FNV-1a 哈希映射到固定维度向量再 L2 归一化，重叠词元 → 正相似度 |
-| 存储 / 检索 | [RagService.java](../../src/main/java/com/agentstudio/rag/RagService.java) | `SimpleVectorStore` + 本地 JSON 持久化，`similaritySearch` 返回 top-k 与分数 |
-| Agent 工具 | [KnowledgeTools.java](../../src/main/java/com/agentstudio/rag/KnowledgeTools.java) | `retrieve_knowledge` 工具，模型按需调用 |
+| 读取 | `src/main/java/com/agentstudio/file/parser/` | 已有：PDF / Word / Excel / 文本解析成纯文本 |
+| 切块 | `src/main/java/com/agentstudio/rag/TextChunker.java` | 按字符切块 + 重叠，优先在段落边界断开，对 CJK 和拉丁文本一视同仁 |
+| 向量化 | `src/main/java/com/agentstudio/rag/HashEmbeddingModel.java` | 实现 `EmbeddingModel`：对词元做 FNV-1a 哈希映射到固定维度向量再 L2 归一化，重叠词元 → 正相似度 |
+| 存储 / 检索 | `src/main/java/com/agentstudio/rag/RagService.java` | `SimpleVectorStore` + 本地 JSON 持久化，`similaritySearch` 返回 top-k 与分数 |
+| Agent 工具 | `src/main/java/com/agentstudio/rag/KnowledgeTools.java` | `retrieve_knowledge` 工具，模型按需调用 |
 
 关于 `HashEmbeddingModel` 要诚实说明：它是一个**离线、确定性的词法级 embedding**，不是语义 embedding。它对中文单字 / 二元组、英文单词 / 二元组做哈希，向量归一化后，共享词元的文本得到正余弦相似度。它存在的意义是让"切块 → 向量化 → 向量库 → 相似检索"整条流水线在没有外部模型、没有 Key 的情况下也能跑通和测试。接真实语义检索时，把它换成任意 `EmbeddingModel`（OpenAI / DashScope `text-embedding-v3` / 本地 embedding），其余代码不动——`RagService` 只依赖 `EmbeddingModel` 和 `VectorStore` 接口。
 
@@ -700,7 +789,7 @@ Spring AI Alibaba 参与的是其中两环：DashScope 的 embedding 模型（�
 
 接入点有三个，互相独立：
 
-1. **上传自动入库**：[FileController.java](../../src/main/java/com/agentstudio/web/FileController.java) 在上传并解析出文本后，默认调 `RagService.index(...)` 把内容切块入库（`ai.rag.auto-index-uploads` 控制，图片跳过）。
+1. **上传自动入库**：`src/main/java/com/agentstudio/web/FileController.java` 在上传并解析出文本后，默认调 `RagService.index(...)` 把内容切块入库（`ai.rag.auto-index-uploads` 控制，图片跳过）。
 2. **对话中检索**：`KnowledgeTools` 暴露 `retrieve_knowledge` 工具，`AgentService` 在构建 Agent 时把它和 Skills、TodoList、MCP 一起注册（由 `ai.rag.enabled` 控制，普通 / FinXScope 两种模式都可用）。模型判断问题需要文档支撑时调用它，返回片段带来源和相似度。
 3. **直接通过 API**：
 
@@ -789,21 +878,21 @@ public String retrieveKnowledge(@ToolParam(description = "用于检索的问题�
 
 | 主题 | 位置 |
 | --- | --- |
-| 统一网关 | [FinXScopeGateway.java](../../src/main/java/com/agentstudio/finxscope/gateway/FinXScopeGateway.java) |
-| 接入过滤器 | [FinXScopeFilter.java](../../src/main/java/com/agentstudio/finxscope/web/FinXScopeFilter.java) |
-| Agent 组装与流式事件 | [AgentService.java](../../src/main/java/com/agentstudio/agent/AgentService.java) |
-| ChatModel 封装 | [FinXScopeChatModel.java](../../src/main/java/com/agentstudio/agent/model/FinXScopeChatModel.java)、[ChatModelConfig.java](../../src/main/java/com/agentstudio/config/ChatModelConfig.java) |
-| 多 Agent Graph | [finxscope/graph/](../../src/main/java/com/agentstudio/finxscope/graph/)、[finxscope/agents.xml](../../finxscope/agents.xml) |
-| 意图引擎 | [finxscope/intent/](../../src/main/java/com/agentstudio/finxscope/intent/) |
-| 三层记忆 | [finxscope/memory/](../../src/main/java/com/agentstudio/finxscope/memory/) |
-| 输入安全与权限 | [finxscope/security/](../../src/main/java/com/agentstudio/finxscope/security/) |
-| 审计与可观测 | [finxscope/audit/](../../src/main/java/com/agentstudio/finxscope/audit/)、[finxscope/observability/](../../src/main/java/com/agentstudio/finxscope/observability/) |
-| TodoList | [finxscope/todo/](../../src/main/java/com/agentstudio/finxscope/todo/) |
-| 工作流引擎 | [finxscope/workflow/](../../src/main/java/com/agentstudio/finxscope/workflow/) |
-| 知识检索（RAG） | [rag/](../../src/main/java/com/agentstudio/rag/)、[FileController.java](../../src/main/java/com/agentstudio/web/FileController.java) |
-| 声明式技能 | [finxscope/skills.yml](../../finxscope/skills.yml) |
-| 意图树 | [finxscope/intent-tree.yml](../../finxscope/intent-tree.yml) |
-| 项目说明 | [README.md](../../README.md)、[FINXSCOPE.md](../FINXSCOPE.md) |
+| 统一网关 | `src/main/java/com/agentstudio/finxscope/gateway/FinXScopeGateway.java` |
+| 接入过滤器 | `src/main/java/com/agentstudio/finxscope/web/FinXScopeFilter.java` |
+| Agent 组装与流式事件 | `src/main/java/com/agentstudio/agent/AgentService.java` |
+| ChatModel 封装 | `src/main/java/com/agentstudio/agent/model/FinXScopeChatModel.java`、`src/main/java/com/agentstudio/config/ChatModelConfig.java` |
+| 多 Agent Graph | `src/main/java/com/agentstudio/finxscope/graph/`、`finxscope/agents.xml` |
+| 意图引擎 | `src/main/java/com/agentstudio/finxscope/intent/` |
+| 三层记忆 | `src/main/java/com/agentstudio/finxscope/memory/` |
+| 输入安全与权限 | `src/main/java/com/agentstudio/finxscope/security/` |
+| 审计与可观测 | `src/main/java/com/agentstudio/finxscope/audit/`、`src/main/java/com/agentstudio/finxscope/observability/` |
+| TodoList | `src/main/java/com/agentstudio/finxscope/todo/` |
+| 工作流引擎 | `src/main/java/com/agentstudio/finxscope/workflow/` |
+| 知识检索（RAG） | `src/main/java/com/agentstudio/rag/`、`src/main/java/com/agentstudio/web/FileController.java` |
+| 声明式技能 | `finxscope/skills.yml` |
+| 意图树 | `finxscope/intent-tree.yml` |
+| 项目说明 | `README.md`、`docs/FINXSCOPE.md` |
 
 常用接口：
 
