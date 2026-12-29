@@ -58,6 +58,18 @@ curl -N -X POST http://localhost:8080/api/finxscope/chat/stream \
 
 更多配置、API、扩展点与升级路径见 [docs/FINXSCOPE.md](docs/FINXSCOPE.md)。
 
+## 普通模式下的多节点 Graph Agent
+
+普通模式下除了单 Agent ReAct，还可以切换到 XML 定义的多节点 Graph（`finxscope/agents.xml` → Spring AI Alibaba `StateGraph`，每个节点包一个 `ReactAgent`）：
+
+- 页面切到「普通模式」后，右上角会出现「单 Agent ReAct / 多节点 Graph」下拉框；选择「多节点 Graph」即可（会记住上次选择）
+- 示例图：调研 → 分析 →（分析输出包含“风险”时）合规审核 → 汇总；修改 `finxscope/agents.xml` 后 `POST /api/finxscope/agents/graph/reload` 热加载
+- 页面会渲染一张 SVG 节点图（按 XML 的节点 / 边自动布局）：节点未执行时灰暗，运行时琥珀色脉冲高亮，完成后绿色点亮，未命中的分支节点标记为跳过；节点下方的状态行实时显示当前调用、耗时与输出摘要，`查看各节点输出` 可展开完整内容
+- 对应 SSE 事件：`graph_start`（节点、边、分支定义）、`graph_node_start`、`graph_node_end`（带 `preview`、`durationMs`）、`graph_done`（`visited`、`durationMs`），随后是最终答案的 `delta` 与 `done`
+- 接口上等价于 `POST /api/chat/stream` 请求体加 `"agentForm": "graph"`（仅普通模式生效；FinXScope 模式仍走网关治理链路）
+- 说明：Graph 模式下图片附件只传入解析文本，图片多模态未接入图节点；节点可用工具由 XML 中 `<agent>` 的 `<tools>` 决定（如 `list_skills`、`read_skill`、`run_skill_script` 或 MCP 工具名）
+- FinXScope 模式同样有节点图可视化：网关会按处理顺序实时推送 `pipeline_start` / `pipeline_stage` 事件，页面依次点亮 输入安全 → 意图识别 → 权限校验 → 记忆装配 → Agent 执行 → 记忆写回 → 审计指标；被安全策略拦截时对应节点变红、后续节点标记跳过
+
 ## 技术栈与版本
 
 | 组件 | 版本 |
@@ -395,7 +407,7 @@ await server.connect(new StdioServerTransport());
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/chat/stream` | SSE 聊天。请求体：`{"message":"...","threadId":"...","attachmentIds":["..."]}` |
+| POST | `/api/chat/stream` | SSE 聊天。请求体：`{"message":"...","threadId":"...","attachmentIds":["..."],"skill":"可选","agentForm":"react 或 graph（普通模式）"}` |
 | GET | `/api/skills` | 技能列表 |
 | GET | `/api/skills/{name}` | 技能详情（含 SKILL.md） |
 | POST | `/api/skills/reload` | 重新扫描技能目录 |

@@ -188,11 +188,7 @@ button {
 }
 
 .app.mode-normal #finxscope-panel {
-    opacity: 0.72;
-}
-
-.app.mode-normal #finxscope-panel:hover {
-    opacity: 1;
+    display: none;
 }
 
 .pill .dot {
@@ -681,7 +677,7 @@ button {
 
 .suggestions {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
 }
 
@@ -1537,4 +1533,571 @@ button {
     .pill {
         display: none;
     }
+}
+
+/* ---------- normal-mode agent form selector ---------- */
+
+.agent-form-wrap {
+    display: none;
+    align-items: center;
+}
+
+.app.mode-normal .agent-form-wrap {
+    display: inline-flex;
+}
+
+.agent-select {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 11.5px;
+    outline: none;
+    cursor: pointer;
+    max-width: 180px;
+}
+
+.agent-select:hover,
+.agent-select:focus {
+    border-color: rgba(94, 234, 212, 0.42);
+}
+
+.agent-select option {
+    background: #0d121c;
+    color: var(--text);
+}
+
+/* ---------- multi-node graph panel ---------- */
+
+.graph-panel {
+    margin: 0 0 12px 0;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(94, 234, 212, 0.18);
+    background: rgba(94, 234, 212, 0.045);
+}
+
+.graph-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+.graph-badge {
+    font-family: var(--mono);
+    font-size: 9px;
+    letter-spacing: 0.08em;
+    color: #5eead4;
+    background: rgba(94, 234, 212, 0.1);
+    border: 1px solid rgba(94, 234, 212, 0.2);
+    border-radius: 5px;
+    padding: 2px 6px;
+}
+
+.graph-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #d8fbf4;
+}
+
+.graph-status {
+    margin-left: auto;
+    font-size: 10.5px;
+    color: var(--muted);
+}
+
+.graph-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+}
+
+.graph-step {
+    position: relative;
+    padding: 7px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.14);
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.graph-step + .graph-step {
+    margin-top: 16px;
+}
+
+.graph-step + .graph-step::before {
+    content: "↓";
+    position: absolute;
+    left: 14px;
+    top: -16px;
+    height: 16px;
+    line-height: 16px;
+    font-size: 10px;
+    color: #64748b;
+}
+
+.graph-step.running {
+    border-color: rgba(251, 191, 36, 0.5);
+    background: rgba(251, 191, 36, 0.05);
+}
+
+.graph-step.done {
+    border-color: rgba(52, 211, 153, 0.35);
+}
+
+.graph-step.skipped {
+    opacity: 0.5;
+}
+
+.graph-step-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+}
+
+.graph-node-index {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    display: inline-grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 9px;
+    color: #0b0f18;
+    background: #5eead4;
+    flex: 0 0 auto;
+}
+
+.graph-step.pending .graph-node-index,
+.graph-step.skipped .graph-node-index {
+    background: #334155;
+    color: #94a3b8;
+}
+
+.graph-node-label {
+    font-weight: 600;
+    color: #e2e8f0;
+}
+
+.graph-node-id {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: #64748b;
+}
+
+.graph-node-state {
+    margin-left: auto;
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.graph-step.running .graph-node-state {
+    color: #fbbf24;
+}
+
+.graph-step.done .graph-node-state {
+    color: #34d399;
+}
+
+.graph-node-output {
+    margin-top: 6px;
+}
+
+.graph-preview {
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--muted);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.graph-node-output details {
+    margin-top: 4px;
+}
+
+.graph-node-output summary {
+    cursor: pointer;
+    font-size: 10.5px;
+    color: #7f9ba4;
+    user-select: none;
+}
+
+.graph-node-output pre {
+    margin: 5px 0 0;
+    max-height: 170px;
+    overflow: auto;
+    white-space: pre-wrap;
+    font-size: 10.5px;
+    line-height: 1.5;
+    color: #9fb6bf;
+    background: rgba(0, 0, 0, 0.25);
+    padding: 7px 8px;
+    border-radius: 7px;
+    border: 0;
+}
+
+.graph-notes {
+    margin-top: 8px;
+    font-size: 10px;
+    line-height: 1.6;
+    color: #64748b;
+}
+
+.graph-foot {
+    margin-top: 6px;
+    font-size: 10px;
+    color: var(--faint);
+}
+
+.graph-foot:empty {
+    display: none;
+}
+
+/* ---------- SVG topology graph (multi-node graph & FinXScope pipeline) ---------- */
+
+.graph-panel {
+    background:
+        radial-gradient(120% 90% at 0% 0%, rgba(94, 234, 212, 0.09), transparent 62%),
+        rgba(8, 13, 22, 0.72);
+    border: 1px solid rgba(94, 234, 212, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.graph-canvas {
+    margin: 4px 0 7px 0;
+    padding: 2px 0;
+    overflow-x: auto;
+}
+
+.graph-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 250px;
+    overflow: visible;
+}
+
+.graph-svg text {
+    pointer-events: none;
+    user-select: none;
+}
+
+.graph-svg .gnode rect {
+    fill: rgba(15, 23, 42, 0.72);
+    stroke: #334155;
+    stroke-width: 1.2;
+    transition: fill 0.25s ease, stroke 0.25s ease;
+}
+
+.graph-svg .gnode .glabel {
+    fill: #94a3b8;
+    font-family: var(--font);
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.graph-svg .gnode .glabel.compact {
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.graph-svg .gnode .gsub {
+    fill: #64748b;
+    font-family: var(--mono);
+    font-size: 8.5px;
+    letter-spacing: 0.03em;
+}
+
+.graph-svg .gnode .gdot {
+    fill: #475569;
+    transition: fill 0.25s ease;
+}
+
+.graph-svg .gnode.pending {
+    opacity: 0.82;
+}
+
+.graph-svg .gnode.running rect {
+    fill: rgba(251, 191, 36, 0.14);
+    stroke: #fbbf24;
+    filter: drop-shadow(0 0 7px rgba(251, 191, 36, 0.55));
+    animation: gnodePulse 1.15s ease-in-out infinite;
+}
+
+.graph-svg .gnode.running .glabel {
+    fill: #fde68a;
+}
+
+.graph-svg .gnode.running .gdot {
+    fill: #fbbf24;
+}
+
+.graph-svg .gnode.done rect {
+    fill: rgba(52, 211, 153, 0.13);
+    stroke: #34d399;
+    filter: drop-shadow(0 0 6px rgba(52, 211, 153, 0.3));
+}
+
+.graph-svg .gnode.done .glabel {
+    fill: #d1fae5;
+}
+
+.graph-svg .gnode.done .gdot {
+    fill: #34d399;
+}
+
+.graph-svg .gnode.failed rect {
+    fill: rgba(251, 113, 133, 0.14);
+    stroke: #fb7185;
+    filter: drop-shadow(0 0 6px rgba(251, 113, 133, 0.35));
+}
+
+.graph-svg .gnode.failed .glabel {
+    fill: #fecdd3;
+}
+
+.graph-svg .gnode.failed .gdot {
+    fill: #fb7185;
+}
+
+.graph-svg .gnode.skipped {
+    opacity: 0.38;
+}
+
+.graph-svg .gnode.skipped rect {
+    stroke-dasharray: 3 3;
+}
+
+.graph-svg .gedge {
+    fill: none;
+    stroke: #334155;
+    stroke-width: 1.4;
+    transition: stroke 0.25s ease;
+}
+
+.graph-svg .gedge.branch {
+    stroke: #475569;
+    stroke-dasharray: 4 3;
+}
+
+.graph-svg .gedge.running {
+    stroke: #fbbf24;
+    stroke-dasharray: 5 4;
+    animation: gdash 0.8s linear infinite;
+}
+
+.graph-svg .gedge.done {
+    stroke: #34d399;
+}
+
+.graph-svg .gedge.failed {
+    stroke: #fb7185;
+}
+
+.graph-svg .gedge-arrow {
+    fill: #475569;
+    transition: fill 0.25s ease;
+}
+
+.graph-svg .gedge-arrow.running {
+    fill: #fbbf24;
+}
+
+.graph-svg .gedge-arrow.done {
+    fill: #34d399;
+}
+
+.graph-svg .gedge-arrow.failed {
+    fill: #fb7185;
+}
+
+.graph-svg .gedge-label {
+    fill: #7f8ea3;
+    font-family: var(--font);
+    font-size: 8.5px;
+}
+
+@keyframes gnodePulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.7; }
+}
+
+@keyframes gdash {
+    to { stroke-dashoffset: -18; }
+}
+
+.graph-live {
+    font-size: 11px;
+    line-height: 1.55;
+    color: #cbd5e1;
+    min-height: 16px;
+    margin: 2px 0 0 0;
+    overflow-wrap: anywhere;
+}
+
+.graph-outputs {
+    margin-top: 7px;
+}
+
+.graph-outputs summary {
+    cursor: pointer;
+    font-size: 10.5px;
+    color: #7f9ba4;
+    user-select: none;
+}
+
+.graph-output-list {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.graph-output-item {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.graph-output-title {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #cbd5e1;
+    margin-bottom: 4px;
+}
+
+.graph-output-title span {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    color: var(--faint);
+    font-weight: 400;
+}
+
+.graph-output-item pre {
+    margin: 0;
+    max-height: 140px;
+    overflow: auto;
+    white-space: pre-wrap;
+    font-size: 10.5px;
+    line-height: 1.5;
+    color: #9fb6bf;
+}
+
+/* ---------- FinXScope pipeline stage detail list ---------- */
+
+.graph-stage-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.graph-stage-list .graph-output-item {
+    padding: 5px 8px;
+}
+
+.graph-stage-list .graph-output-title {
+    margin-bottom: 2px;
+    align-items: center;
+}
+
+.graph-stage-list .graph-output-item pre {
+    max-height: 86px;
+    font-size: 10px;
+    line-height: 1.45;
+}
+
+.graph-output-title .stage-name {
+    flex: 1;
+    color: #cbd5e1;
+    font-weight: 600;
+    font-size: 10.5px;
+}
+
+.graph-output-title .stage-state {
+    font-family: var(--font);
+    font-size: 9px;
+    line-height: 1.4;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #94a3b8;
+    white-space: nowrap;
+}
+
+.graph-output-title .stage-time {
+    min-width: 44px;
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 9px;
+    color: var(--faint);
+    font-weight: 400;
+}
+
+.graph-output-item.pending {
+    opacity: 0.55;
+}
+
+.graph-output-item.pending .stage-state {
+    color: #64748b;
+}
+
+.graph-output-item.pending pre {
+    color: #64748b;
+}
+
+.graph-output-item.running {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.06);
+}
+
+.graph-output-item.running .stage-state {
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.5);
+}
+
+.graph-output-item.running pre {
+    color: #fde68a;
+}
+
+.graph-output-item.done {
+    border-color: rgba(52, 211, 153, 0.28);
+}
+
+.graph-output-item.done .stage-state {
+    color: #34d399;
+    border-color: rgba(52, 211, 153, 0.42);
+}
+
+.graph-output-item.failed {
+    border-color: rgba(251, 113, 133, 0.45);
+    background: rgba(251, 113, 133, 0.07);
+}
+
+.graph-output-item.failed .stage-state {
+    color: #fb7185;
+    border-color: rgba(251, 113, 133, 0.5);
+}
+
+.graph-output-item.failed pre {
+    color: #fecdd3;
+}
+
+.graph-output-item.skipped {
+    opacity: 0.45;
+}
+
+.graph-output-item.skipped .stage-state {
+    color: #64748b;
 }

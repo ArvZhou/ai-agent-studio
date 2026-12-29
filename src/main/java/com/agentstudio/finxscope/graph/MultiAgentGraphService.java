@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 import com.agentstudio.finxscope.graph.AgentGraphDefinition.AgentDef;
 import com.agentstudio.finxscope.graph.AgentGraphDefinition.BranchDef;
@@ -136,6 +137,20 @@ public class MultiAgentGraphService {
      * Runs the configured graph once and returns per-node outputs in execution order.
      */
     public Map<String, Object> run(String input, String threadId) {
+        return execute(input, threadId, null);
+    }
+
+    /**
+     * Runs the configured graph and emits node lifecycle events
+     * ({@code graph_node_start} / {@code graph_node_end}) to the sink as they happen.
+     */
+    public Map<String, Object> runStreaming(String input, String threadId,
+                                            Consumer<Map<String, Object>> eventSink) {
+        return execute(input, threadId, eventSink);
+    }
+
+    private Map<String, Object> execute(String input, String threadId,
+                                        Consumer<Map<String, Object>> eventSink) {
         AgentGraphDefinition def = definition;
         if (def == null) {
             throw new IllegalStateException(loadError != null
@@ -157,6 +172,11 @@ public class MultiAgentGraphService {
         for (NodeDef node : def.nodes()) {
             outputKeyByNode.put(node.id(), node.outputKey());
         }
+        Map<String, String> agentLabels = new LinkedHashMap<>();
+        for (AgentDef agent : def.agents()) {
+            agentLabels.put(agent.id(),
+                    agent.name() == null || agent.name().isBlank() ? agent.id() : agent.name());
+        }
 
         KeyStrategyFactory strategyFactory = () -> {
             Map<String, KeyStrategy> strategies = new LinkedHashMap<>();
@@ -176,7 +196,8 @@ public class MultiAgentGraphService {
                 }
                 String nodeThreadId = runId + ":" + node.id();
                 stateGraph.addNode(node.id(), AsyncNodeAction.node_async(
-                        state -> executeNode(node, agent, state, nodeThreadId, visited)));
+                        state -> executeNode(node, agent, state, nodeThreadId, visited,
+                                agentLabels, eventSink)));
             }
             for (EdgeDef edge : def.edges()) {
                 stateGraph.addEdge(graphRef(edge.from()), graphRef(edge.to()));
@@ -243,17 +264,53 @@ public class MultiAgentGraphService {
                                             ReactAgent agent,
                                             OverAllState state,
                                             String agentThreadId,
-                                            List<String> visited) throws Exception {
+                                            List<String> visited,
+                                            Map<String, String> agentLabels,
+                                            Consumer<Map<String, Object>> eventSink) throws Exception {
+        String label = agentLabels.getOrDefault(node.agent(), node.agent());
+        log.info("Graph node '{}' ({}) started thread={}", node.id(), label, agentThreadId);
+        emit(eventSink, nodeEvent("graph_node_start", node, label, null, 0));
+
         String prompt = buildNodePrompt(node, state);
         long start = System.currentTimeMillis();
         RunnableConfig config = RunnableConfig.builder().threadId(agentThreadId).build();
         AssistantMessage answer = agent.call(prompt, config);
         String text = answer == null || answer.getText() == null ? "" : answer.getText();
+        long duration = System.currentTimeMillis() - start;
         visited.add(node.id());
         metrics.increment("finxscope_multi_agent_node_calls_total");
-        metrics.recordTime("finxscope_multi_agent_node_duration_ms", System.currentTimeMillis() - start);
-        log.debug("Multi-agent node '{}' finished in {} ms", node.id(), System.currentTimeMillis() - start);
+        metrics.recordTime("finxscope_multi_agent_node_duration_ms", duration);
+        log.info("Graph node '{}' finished in {} ms ({} chars)", node.id(), duration, text.length());
+        emit(eventSink, nodeEvent("graph_node_end", node, label, text, duration));
         return Map.of(node.outputKey(), text);
+    }
+
+    private static Map<String, Object> nodeEvent(String type, NodeDef node, String label,
+                                                 String text, long durationMs) {
+        Map<String, Object> event = new LinkedHashMap<>();
+        event.put("type", type);
+        event.put("node", node.id());
+        event.put("agent", node.agent());
+        event.put("label", label);
+        if (text != null) {
+            event.put("preview", text.length() <= 1200 ? text : text.substring(0, 1200) + "…");
+        }
+        if (durationMs > 0) {
+            event.put("durationMs", durationMs);
+        }
+        return event;
+    }
+
+    private static void emit(Consumer<Map<String, Object>> eventSink, Map<String, Object> event) {
+        if (eventSink == null) {
+            return;
+        }
+        try {
+            eventSink.accept(event);
+        }
+        catch (Exception e) {
+            log.debug("Graph event sink failed: {}", e.getMessage());
+        }
     }
 
     private String buildNodePrompt(NodeDef node, OverAllState state) {

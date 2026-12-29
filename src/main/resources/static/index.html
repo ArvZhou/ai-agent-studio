@@ -18,7 +18,7 @@
             </div>
             <div class="brand-text">
                 <div class="brand-title">Agent Studio</div>
-                <div class="brand-sub">FinXScope 底座 · Spring AI Alibaba 1.1.2.2 · Skills · MCP</div>
+                <div class="brand-sub" id="brand-sub">FinXScope 底座 · Spring AI Alibaba 1.1.2.2 · Skills · MCP</div>
             </div>
         </div>
         <div class="topbar-actions">
@@ -27,6 +27,12 @@
                 <span class="mode-track" aria-hidden="true"><span class="mode-knob"></span></span>
                 <span class="mode-label" id="mode-label">FinXScope 模式</span>
             </button>
+            <label class="agent-form-wrap" title="普通模式下的 Agent 形态：单 Agent ReAct 或多节点 Graph">
+                <select id="agent-form-select" class="agent-select" aria-label="普通模式 Agent 形态">
+                    <option value="react">单 Agent ReAct</option>
+                    <option value="graph">多节点 Graph</option>
+                </select>
+            </label>
             <span class="pill" id="model-pill">
                 <span class="dot"></span><span id="model-name">connecting…</span>
             </span>
@@ -113,20 +119,7 @@
                     </div>
                     <h1>让 Agent 使用你的工具</h1>
                     <p>本地 Skills 负责流程，MCP 负责连接，附件负责上下文。上传一份文档，或直接描述任务。</p>
-                    <div class="suggestions">
-                        <button class="suggestion" data-prompt="先列出你有哪些 skills，并介绍一下它们的用途。">
-                            <span class="suggestion-title">盘点 Skills</span>
-                            <span class="suggestion-sub">列出本地技能与脚本</span>
-                        </button>
-                        <button class="suggestion" data-prompt="用 text-stats skill 统计这段文字：Agent 把模型、工具和文件连接在了一起。">
-                            <span class="suggestion-title">运行脚本</span>
-                            <span class="suggestion-sub">Python / Node 脚本执行</span>
-                        </button>
-                        <button class="suggestion" data-prompt="看看当前 MCP 提供了哪些工具，并说明它们能做什么。">
-                            <span class="suggestion-title">检查 MCP</span>
-                            <span class="suggestion-sub">查看已连接的服务端工具</span>
-                        </button>
-                    </div>
+                    <div class="suggestions" id="suggestions"></div>
                 </div>
             </div>
 
